@@ -1,251 +1,262 @@
 # gozer
 
-> One static Go service that speaks the three classic collaborative-filtering
-> spam networks — **DCC**, **Razor** and **Pyzor** — **all in-process**, behind
-> one authenticated HTTP endpoint.
+[![CI](https://github.com/myguard-labs/gozer/actions/workflows/ci.yml/badge.svg)](https://github.com/myguard-labs/gozer/actions/workflows/ci.yml)
+[![Release](https://github.com/myguard-labs/gozer/actions/workflows/release.yml/badge.svg)](https://github.com/myguard-labs/gozer/actions/workflows/release.yml)
 
-No Perl, no Python, no per-message subprocess forks, no supervisor: gozer is the
-whole backend in one ~6 MB distroless binary. `POST /check` hands it a raw
-message; it queries all three networks concurrently, caches the verdict by body
-hash (in-memory LRU or shared Redis), and answers JSON. Every backend is
-best-effort — if one network is unreachable it simply doesn't score and the
-service stays healthy.
+gozer is an HTTP server that looks a mail up in three spam networks at once:
+[DCC](https://www.dcc-servers.net/dcc/), [Razor](https://razor.sourceforge.net/)
+and [Pyzor](https://github.com/SpamExperts/pyzor). Your mail filter posts the raw
+message to `/check` and gets one JSON answer.
 
-```
-  ┌─────────────────────┐    HTTP :8077 + token    ┌──────────────────────────────┐
-  │ rspamd (your image) │  ──── POST /check ───►   │  gozer  (distroless, nonroot)│
-  │ dcc_razor_pyzor.lua │                          │   ├─ gdcc   (DCC,   in-proc) │
-  │                     │  ◄─── JSON verdict ───   │   ├─ gazor  (Razor, in-proc) │
-  │                     │                          │   └─ gyzor  (Pyzor, in-proc) │
-  └─────────────────────┘                          └──────────────────────────────┘
-```
+The usual way to ask these networks is to start a C, a Perl and a Python program
+for every message. gozer has all three clients built in as Go libraries, so it
+starts nothing. It is one binary of about 9 MB that needs no Perl, Python or
+`/var/dcc`.
 
-## The DRP family
-
-Three pure-Go network clients, one orchestrator binary, one Docker deployment —
-each wire-compatible with the original perl/python/C tool:
-
-| Repo | Role |
-|------|------|
-| [gdcc](https://github.com/myguard-labs/gdcc) | DCC client — library + CLI |
-| [gazor](https://github.com/myguard-labs/gazor) | Razor 2 client — library + CLI |
-| [gyzor](https://github.com/myguard-labs/gyzor) | Pyzor client — library + CLI |
-| [gozer](https://github.com/myguard-labs/gozer) | backend binary — links all three in-process behind one HTTP endpoint |
-| [rspamd-dcc-razor-pyzor](https://github.com/myguard-labs/rspamd-dcc-razor-pyzor) | Docker deployment — gozer image + rspamd plugin + dovecot sieve |
-
-gozer is the orchestrator: it links the three clients in-process (no `dccifd`
-daemon for DCC) and adds the HTTP, cache, auth and metrics layer. Background:
-[why we rewrote them in Go](https://github.com/myguard-labs/rspamd-dcc-razor-pyzor#the-go-rewrite-gazor-gyzor-gdcc-gozer).
-
-### The name
-
-Gozer is the shape-shifting god from *Ghostbusters* who shows up at the end and
-makes everyone else do the work — it summons the Terror Dogs and the Marshmallow
-Man and just orchestrates the carnage. That is this binary's job: **gozer**
-commands the three minions — **g**dcc, **g**azor and **g**yzor — and stitches
-their answers together. It is deliberately *not* a fourth `g*z*r` network client;
-the three clients each speak one wire protocol, and gozer is the conductor that
-runs all three at once behind the HTTP/cache/auth layer. (It also happens to
-orchestrate **D**CC + **R**azor + **P**yzor, which the project calls *DRP*.)
-
-## Usage
-
-```
-gozer [serve]               run the HTTP backend on GOZER_HOST:GOZER_PORT (default 0.0.0.0:8077)
-gozer stats [...]           fetch and print the local /metrics exposition
-gozer health [...]          probe the local /health endpoint (container HEALTHCHECK); --host/--port as for serve
-gozer razor-register [...]  obtain a Razor identity and persist it (--user/--pass/--out)
-gozer pyzor-register [...]  generate/save a Pyzor account credential (--user/--key/--home/--servers)
-gozer dcc-register [...]    save a DCC client-id + password (--client-id/--passwd/--out)
-gozer version               print the version
+```text
+ mail filter ── POST /check + token ──▶ gozer :8077 ─┬─ gdcc  ── DCC
+             ◀──────── JSON ──────────               ├─ gazor ── Razor
+                                                     └─ gyzor ── Pyzor
 ```
 
-Build (deps are vendored, so the build is fully offline — no module proxy / git fetch):
+A network that is down adds nothing to the verdict. The other two still answer,
+and gozer stays healthy.
+
+To use it with rspamd, SpamAssassin or Dovecot, start at
+[rspamd-dcc-razor-pyzor](https://github.com/myguard-labs/rspamd-dcc-razor-pyzor).
+That repository has the Docker image, the plugins and the install steps.
+
+## Quick start
+
+```sh
+export GOZER_TOKEN=$(openssl rand -hex 32)
+gozer serve --host 127.0.0.1 &
+sleep 1
+
+curl -s --data-binary @message.eml -H "X-DRP-Token: $GOZER_TOKEN" \
+  http://127.0.0.1:8077/check
+# {"dcc":{"action":"unknown","bulk":0},"razor":{"hit":false},"pyzor":{"count":0,"wl":0}}
+```
+
+Use `--data-binary`. Plain `-d` strips the newlines, and then you are asking about a
+different message.
+
+## Install
+
+[Releases](https://github.com/myguard-labs/gozer/releases) have binaries for Linux,
+FreeBSD and OpenBSD, on amd64 and arm64. [`download.sh`](download.sh) fetches the
+latest one and installs it only if it matches the release's `checksums.txt`. Tell it
+the OS, the architecture and where to put the binary:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/myguard-labs/gozer/main/download.sh
+sh download.sh linux amd64 /usr/local/bin
+```
+
+A fourth argument, `gazor`, `gyzor` or `gdcc`, gets you that program instead. No curl?
+Download the script with `fetch` on FreeBSD or `ftp` on OpenBSD. The script itself
+uses whichever it finds.
+
+The Linux and FreeBSD binaries are static. OpenBSD wants system calls to go through
+its libc, so those link to libc and libpthread from the base system.
+
+To build it yourself, with the dependencies already in `vendor/`:
 
 ```sh
 go build -mod=vendor -trimpath -ldflags="-s -w" -o gozer ./cmd/gozer
 ```
 
-Every `serve` option is settable by **environment variable OR CLI flag**
-(precedence: flag > env > default). The request body is capped at **8 MiB**
-(`413` over the limit; an empty one gets `400`). `/check`, `/report` and `/revoke` require the token;
-`/health` and `/metrics` do not.
+## Commands
 
-### Registering identities
+```text
+gozer [serve]           run the HTTP server (default 0.0.0.0:8077)
+gozer stats             print the metrics of the local server
+gozer health            check the local server, for a container HEALTHCHECK
+gozer razor-register    get a Razor identity and save it (--user/--pass/--out)
+gozer pyzor-register    make a Pyzor key and save it (--user/--key/--home/--servers)
+gozer dcc-register      save a DCC client-id and password (--client-id/--passwd/--out)
+gozer version           print the version
+```
 
-Each `*-register` subcommand persists the credential to the exact place gozer
-loads it from **and** prints it as bare `KEY=value` env lines so it can be
-supplied via the environment instead:
+`stats` and `health` take the same `--host` and `--port` as `serve`.
+
+## HTTP API
+
+The body is the raw message, at most 8 MiB. Every `POST` needs the token, as
+`Authorization: Bearer <token>` or `X-DRP-Token: <token>`.
+
+| Request | What it does | Answer |
+| --- | --- | --- |
+| `POST /check` | Looks the message up. Reports nothing. | see below |
+| `POST /report` | Reports it as spam. | `{"dcc":true,"razor":true,"pyzor":true}` |
+| `POST /revoke` | Reports it as ham. DCC cannot take a report back, so its value is `null`. | `{"dcc":null,"razor":true,"pyzor":true}` |
+| `GET /health` | Health check, no token. | `ok` |
+| `GET /metrics` | Prometheus metrics, no token. | text |
+
+```json
+{ "dcc":   { "action": "reject", "bulk": 16777200 },
+  "razor": { "hit": true },
+  "pyzor": { "count": 42, "wl": 0 } }
+```
+
+- `dcc.bulk` is how often DCC has seen the message body. At 16777200 DCC stops
+  counting and calls it "many"; only then is the action `reject`. Below that it is
+  `unknown`, and your filter can set its own threshold. `bulk` is `null` if DCC
+  whitelists the message, has no count for the body or did not answer.
+- `pyzor.count` is the number of reports and `pyzor.wl` the number of whitelistings. A
+  message without usable text has no Pyzor digest and gets 0.
+- An answer from the cache has the header `X-DRP-Cache: hit`.
+
+| Status | Meaning |
+| --- | --- |
+| `400` | empty body |
+| `401` | wrong or missing token |
+| `413` | body over 8 MiB |
+| `503` | no token configured, no free slot within the backend timeout, or more than 1,024 requests already waiting |
+
+If a network fails, the answer looks the same as "not found" for Razor and Pyzor. The
+log and `gozer_backend_error_total{backend="dcc|razor|pyzor"}` tell you which one it
+was. The metrics also count requests, wrong tokens, cache hits and misses and Redis
+errors, and have a latency histogram.
+
+## Configuration
+
+Set an environment variable, or the flag if there is one. The flag wins.
+
+| Variable | Flag | Default | Purpose |
+| --- | --- | --- | --- |
+| `GOZER_TOKEN`, `GOZER_TOKEN_FILE` | `--token` | none | Shared secret. Without it every `POST` gets a `503`. |
+| `GOZER_HOST`, `GOZER_PORT` | `--host`, `--port` | `0.0.0.0`, `8077` | Listen address. |
+| `GOZER_MAX_CONCURRENT` | `--max-concurrent` | number of CPUs | Requests handled at once, each with up to 8 MiB of mail. |
+| `GOZER_BACKEND_TIMEOUT` | `--backend-timeout` | `6` | Time for all three lookups of one request, DNS included. Seconds, or a value like `1m30s`; at most 10 minutes. |
+| `GOZER_CACHE_TTL` | `--cache-ttl` | `300` | Seconds to keep a verdict. `0` turns the cache off. |
+| `GOZER_CACHE_SIZE` | `--cache-size` | `4096` | Verdicts kept in memory. |
+| `GOZER_REDIS_URL` | | none | Shared cache, e.g. `redis://valkey:6379/5`. |
+| `GOZER_REDIS_PREFIX` | | `drp:check:` | Prefix for the Redis keys. |
+| `GOZER_VERBOSE` | `--verbose` | `0` | Log every request, and the configuration at startup. |
+| `GOZER_LOG_STDOUT` | `--log-stdout` | `0` | Send informational lines to stdout. Errors and warnings stay on stderr. |
+| `RAZOR_MIN_CF` | `--min-cf` | `ac` | Lowest Razor confidence that counts: `ac` (the server's average), `ac+N`, `ac-N` or a number. |
+
+### The cache
+
+The key is the SHA-256 of the whole message, headers included. The same spam sent to
+someone else has another `To` and is looked up again. A verdict with a failed lookup
+is not cached.
+
+With `GOZER_REDIS_URL` several servers share one cache, and a report on one of them
+clears the verdict for all. There are two exceptions: while Redis is down, and while
+old and new versions run side by side. The others can then keep the old verdict for up
+to `GOZER_CACHE_TTL`. Give servers that ask other networks, or use another
+`RAZOR_MIN_CF`, a prefix of their own.
+
+### Identities
+
+Checking works anonymously on all three networks. Reporting to Razor needs an
+identity; without one, `/report` skips Razor.
+
+| Network | From the environment | From a file |
+| --- | --- | --- |
+| Razor | `RAZOR_USER` and `RAZOR_PASS` | `gazor-identity` in `RAZORHOME` or `--razor-home` (`/var/lib/razor`) |
+| DCC | `DCC_CLIENT_ID` and `DCC_CLIENT_PASSWD` | `DCC_IDS`, or `/var/dcc/ids` |
+| Pyzor | `GYZOR_USER` and `GYZOR_KEY`, for every server | `accounts` in `PYZOR_HOME` or `--pyzor-home` (`/var/lib/pyzor`) |
+
+The environment wins. `RAZOR_USER`, `RAZOR_PASS`, `DCC_CLIENT_PASSWD` and `GYZOR_KEY`
+also have a `_FILE` form that reads the value from a file, such as a Docker secret.
+
+The `*-register` commands save an identity where gozer looks for it. They also print
+it as `KEY=value` lines, in case you would rather use the environment:
 
 ```sh
 gozer pyzor-register --user alice | grep '^GYZOR_' > pyzor.env
 ```
 
-It prints `RAZOR_USER`/`RAZOR_PASS`, `GYZOR_USER`/`GYZOR_KEY`/`GYZOR_SALT`, or
-`DCC_CLIENT_ID` respectively. These reuse the gyzor/gazor/gdcc
-library register code, so the on-disk formats match the standalone CLIs exactly.
-DCC has no client-side registration (the dccd operator issues the id+password), so
-`dcc-register` only saves what you supply, and does not print the password; for the
-environment, set `DCC_CLIENT_PASSWD` yourself.
+DCC has no registration: a server operator gives you the id and password.
+`dcc-register` saves those, and does not print the password.
 
-## Configuration
+**Pyzor accounts file.** This is the same file `pyzor` itself writes, one line per
+server:
 
-| Variable | Flag | Default | Purpose |
-|----------|------|---------|---------|
-| `GOZER_TOKEN` / `GOZER_TOKEN_FILE` | `--token` | — | Shared secret for POST auth. **Required** — without it every POST returns `503`. |
-| `GOZER_HOST` / `GOZER_PORT` | `--host` / `--port` | `0.0.0.0` / `8077` | HTTP bind address. |
-| `GOZER_MAX_CONCURRENT` | `--max-concurrent` | CPU count | Max in-flight requests, each with up to 8 MiB of mail. A request that finds no free slot within the backend timeout gets `503`. |
-| `GOZER_BACKEND_TIMEOUT` | `--backend-timeout` | `6` (s) | Per-request budget for the backend fan-out, name lookups included; at most 10 minutes. A plain number is seconds, `1m30s` works too. |
-| `GOZER_CACHE_TTL` | `--cache-ttl` | `300` (s) | Verdict cache lifetime; `0` disables. |
-| `GOZER_CACHE_SIZE` | `--cache-size` | `4096` | In-memory LRU entries. |
-| `GOZER_REDIS_URL` | — | — | Shared cache across scanners, e.g. `redis://valkey:6379/5`. Else in-process LRU. A report on one scanner then counts for all, except while Redis is down or while old and new versions run side by side: the others can then keep the old verdict for up to `GOZER_CACHE_TTL`. Scanners with other servers or another `RAZOR_MIN_CF` need another prefix. |
-| `GOZER_REDIS_PREFIX` | — | `drp:check:` | Redis key prefix. |
-| `GOZER_VERBOSE` | `--verbose` | `0` | Per-request + startup config logging. |
-| `GOZER_LOG_STDOUT` | `--log-stdout` | `0` | Info/access logs to stdout; errors/warnings always stay on stderr. |
+```text
+# host : port : username : salt,key
+public.pyzor.org : 24441 : you@example.com : 0123abcd,4567ef89...
+```
 
-### Identities — one per network
-
-Anonymous works for every network and is the default. To use a **known or shared
-identity**, supply it as below. Each takes
-credentials from the environment or from a file. (`gozer *-register` writes
-the right file for you — see [Registering identities](#registering-identities).)
-
-| Network | How to authenticate | Anonymous default |
-|---------|---------------------|-------------------|
-| **Razor** | `RAZOR_USER` + `RAZOR_PASS` (each also `_FILE`); else the `gazor-identity` file persisted in `RAZORHOME` or `--razor-home` (`/var/lib/razor`) by `gozer razor-register`. | yes |
-| **DCC** | `DCC_CLIENT_ID` + `DCC_CLIENT_PASSWD` (`_FILE`); else `DCC_IDS` / `/var/dcc/ids`. | yes (id 1) |
-| **Pyzor** | `GYZOR_USER` + `GYZOR_KEY` (`_FILE`), for every server; else a pyzor **`accounts` file** at `$PYZOR_HOME/accounts` (`PYZOR_HOME` or `--pyzor-home`, default `/var/lib/pyzor`); see below. | yes (anonymous) |
-
-**Pyzor accounts file.** Without `GYZOR_USER`, gyzor loads accounts
-the reference-pyzor way, from `$PYZOR_HOME/accounts`. The file is one line per
-server, `host : port : username : salt,key` (exactly the format `pyzor` itself
-writes). In the distroless, read-only image just mount it read-only into the home
-dir (a bind mount or a Docker secret is fine even with `read_only: true`):
+In a read-only container, mount it:
 
 ```yaml
-# docker-compose.yml
-environment:
-  PYZOR_HOME: /var/lib/pyzor          # default; shown for clarity
 volumes:
   - ./pyzor-accounts:/var/lib/pyzor/accounts:ro
 ```
 
-```
-# ./pyzor-accounts   (host : port : username : salt,key)
-public.pyzor.org : 24441 : you@example.com : 0123abcd,4567ef89…
-```
+If a `servers` or `accounts` file is there but cannot be read, gozer switches Pyzor
+off and says so in the log. The alternative is sending your digests to another server
+or under another name. DCC and Razor keep working.
 
-Generate the `salt,key` with `gozer pyzor-register` (or the stock `pyzor` tool);
-gyzor consumes it byte-for-byte. With no accounts file the Pyzor client is
-anonymous to the public server, which is what most setups want.
+### Choosing the servers yourself
 
-A `servers` or `accounts` file in `PYZOR_HOME` that cannot be read turns Pyzor off
-(the log says so) instead of sending digests to another server or as another user.
-DCC and Razor go on.
+It is always DNS. If yours is unreliable, name the servers. Each variable takes a
+comma-separated list of `host[:port]`, where the host is a name or an IP address. Put an
+IPv6 address with a port in brackets: `[2001:db8::1]:6277`.
 
-### DNS-bypass server overrides
+gozer refuses to start if it cannot read a DCC or Pyzor server. It does not check
+`GAZOR_DISCOVERY`: Razor tries those servers in order, and lookups fail only if none of
+them works.
 
-When the container's DNS is flaky, pin each network's servers explicitly
-(comma-separated `host[:port]`, IPv4/IPv6/hostname). gozer does not start with an
-address it cannot read:
+| Variable | Flag | Servers |
+| --- | --- | --- |
+| `DCC_SERVERS` | `--dcc-servers` | DCC |
+| `GYZOR_SERVERS` | `--pyzor-servers` | Pyzor |
+| `GAZOR_DISCOVERY` | `--razor-discovery` | Razor's discovery servers |
 
-| Variable | Flag | Forwarded to |
-|----------|------|--------------|
-| `DCC_SERVERS` | `--dcc-servers` | gdcc (DCC) |
-| `GYZOR_SERVERS` | `--pyzor-servers` | gyzor (Pyzor) |
-| `GAZOR_DISCOVERY` | `--razor-discovery` | gazor (Razor discovery) |
-| `RAZOR_MIN_CF` | `--min-cf` | gazor minimum confidence (`ac`, `ac+N`, `ac-N`, or a number) |
+## What leaves your server
 
-## HTTP API
+gozer never writes a message to disk. The cache, in memory or in Redis, holds a hash
+and a verdict.
 
-Body is always the raw RFC-822 message. POST endpoints need
-`Authorization: Bearer <token>` or `X-DRP-Token: <token>` (`401` wrong, `503` if
-gozer has no token).
+A **check** sends fingerprints: DCC checksums, Razor signatures and a Pyzor digest.
 
-- **`POST /check`** — query only, never reports. Used by the rspamd plugin.
+A **report can send the mail itself**, to Razor. If the Razor server does not know a
+reported part yet, it asks for the text, and gozer uploads that part with the message
+headers. Every Razor client does this. It only happens if you gave gozer a Razor
+identity.
 
-  ```json
-  { "dcc":   { "action": "reject", "bulk": 16777200 },
-    "razor": { "hit": true },
-    "pyzor": { "count": 42, "wl": 0 } }
-  ```
+The connection between your mail filter and gozer is plain HTTP and does carry the
+message. Keep it on a private network.
 
-  `dcc.bulk` is DCC's count for the message body. From 16777200 ("many") the action
-  is `reject`; below that it is `unknown` and the client can apply its own
-  threshold. It is `null` if DCC whitelists the message, has no body count or did
-  not answer.
+## The family
 
-  A message without usable text has no Pyzor digest and gets a Pyzor count of 0.
+| Repository | What it is |
+| --- | --- |
+| [gdcc](https://github.com/myguard-labs/gdcc) | DCC client, library and command |
+| [gazor](https://github.com/myguard-labs/gazor) | Razor client, library and command |
+| [gyzor](https://github.com/myguard-labs/gyzor) | Pyzor client, library and command |
+| [gozer](https://github.com/myguard-labs/gozer) | HTTP server with all three built in |
+| [rspamd-dcc-razor-pyzor](https://github.com/myguard-labs/rspamd-dcc-razor-pyzor) | Docker image, and plugins for rspamd, SpamAssassin and Dovecot |
 
-- **`POST /report`** — report the message as **spam** to all three networks → `{ "dcc": true, "razor": true, "pyzor": true }`. Razor needs an identity for this, and can ask for the text of the message (see [Privacy](#privacy--hardening)).
-- **`POST /revoke`** — report as **ham**. Razor and Pyzor support it; DCC has no network un-report, so its value is `null`.
-- **`GET /health`** — `200 ok`, used by the container healthcheck.
-- **`GET /metrics`** — Prometheus exposition (no auth): per-endpoint counters, requests with a wrong token, cache hit/miss/coalesced, Redis health, `gozer_backend_error_total{backend="dcc|razor|pyzor"}`, and a `gozer_latency_seconds` histogram. `gozer stats` prints it locally (the image ships no curl).
+The article [Rspamd DCC, Razor and Pyzor in one Go backend](https://deb.myguard.nl/articles/rspamd-dcc-razor-pyzor/)
+covers the whole setup. The image is on
+[Docker Hub](https://hub.docker.com/r/eilandert/rspamd-dcc-razor-pyzor).
 
-A cache hit is flagged with `X-DRP-Cache: hit` in the response headers.
+### The name
 
-## Privacy & hardening
+Gozer is the god in *Ghostbusters* who turns up at the end and has minions do the
+work. This one has three: **g**dcc, **g**azor and **g**yzor. Yes, `DRP` is just
+**D**CC, **R**azor and **P**yzor.
 
-The message never touches disk: gozer holds it in memory and computes all three
-checksums in-process. The cache stores only `sha256(body) → verdict`, never the
-body (the same holds for the Redis backend). A `/check`
-sends only what collaborative filtering needs — DCC checksums, Razor signatures,
-Pyzor digests — never the mail. **A `/report` can send the mail itself to Razor:**
-when the Razor server does not know a reported part yet, it asks for its text, and
-gozer uploads that part with the message headers, as every Razor client does. This
-only happens with a Razor identity; without one `/report` skips Razor.
-
-gozer runs non-root with bounded concurrency, every
-POST is token-authenticated, and the image carries no shell, no curl and no
-writable state; the healthcheck is `gozer health` (the binary probing itself).
-
-## Prebuilt binaries
-
-[Releases](https://github.com/myguard-labs/gozer/releases) carry cgo-free
-binaries for Linux, FreeBSD and OpenBSD, each for amd64 and arm64. The Linux and
-FreeBSD ones are static. OpenBSD requires programs to go through its libc, so
-those link to the base system's libc and libpthread and need nothing else.
-
-[`download.sh`](download.sh) fetches the latest one, checks it against the
-release's `checksums.txt`, and installs it only if the checksum matches. Give it
-the OS, the architecture and the destination directory:
+## Tests
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/myguard-labs/gozer/main/download.sh
-sh download.sh freebsd amd64 /usr/local/bin
+go test -mod=vendor ./...    # includes a run from HTTP to three fake networks
+./fuzz.sh                    # fuzzing, 10 minutes per target; ./fuzz.sh 1h for longer
 ```
 
-Without curl, download the script with `fetch` on FreeBSD or `ftp` on OpenBSD;
-the script itself uses whichever is there. Add `gazor`, `gyzor` or
-`gdcc` as a fourth argument to get one of those instead.
-
-## Build / test
-
-```sh
-go build -mod=vendor ./...
-go test  -mod=vendor ./...     # includes an end-to-end test against three fake networks
-./fuzz.sh                      # local long fuzzing (10m/target); ./fuzz.sh 1h for longer
-```
-
-CI (`.github/workflows/ci.yml`): build, a cross-build of every release
-target, the `download.sh` tests, vet, gofmt, `go test -race`, a ~30s fuzz smoke (`FuzzServe`,
-`FuzzParsePyzorServers`), plus staticcheck, gosec, govulncheck and CodeQL. Deep
-fuzzing is local-only via `fuzz.sh`.
-
-## See also
-
-- The rest of the family is in the table above. The
-  [rspamd-dcc-razor-pyzor](https://github.com/myguard-labs/rspamd-dcc-razor-pyzor)
-  deployment builds the gozer image from this repo (gozer is its `docker/gozer`
-  submodule).
-- [The Go rewrite: gazor, gyzor, gdcc, gozer](https://github.com/myguard-labs/rspamd-dcc-razor-pyzor#the-go-rewrite-gazor-gyzor-gdcc-gozer) — why the perl/python/C clients were rewritten in Go
-- Blog article: <https://deb.myguard.nl/2026/06/rspamd-dcc-razor-pyzor-docker-backend/>
-- Docker Hub: <https://hub.docker.com/r/eilandert/rspamd-dcc-razor-pyzor>
+CI also runs the race detector, a short fuzz run, staticcheck, gosec, govulncheck and
+CodeQL, tests `download.sh` and builds every release target.
 
 ## License
 
-**GPLv3**, see [LICENSE](LICENSE). Copyright (C) 2026 Thijs Eilander. The three
-vendored clients keep the licence files in their own directories. gdcc contains
-code ported from DCC, whose notice is in [LICENSE.DCC](LICENSE.DCC).
+GPLv3, see [LICENSE](LICENSE). Copyright (C) 2026 Thijs Eilander. The three clients in
+`vendor/` keep their own licence files. gdcc contains code ported from DCC; its notice
+is in [LICENSE.DCC](LICENSE.DCC).
 
 Releases up to v1.0.0 were published under the MIT licence.
