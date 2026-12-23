@@ -231,5 +231,8 @@ fuzzing is local-only via `fuzz.sh`.
 
 ## License
 
-**MIT** — see [LICENSE](LICENSE). gozer is original work; the three vendored
-clients keep their own licences (gdcc MIT, gazor and gyzor GPLv3).
+**GPLv3**, see [LICENSE](LICENSE). Copyright (C) 2026 Thijs Eilander. The three
+vendored clients keep the licence files in their own directories. gdcc contains
+code ported from DCC, whose notice is in [LICENSE.DCC](LICENSE.DCC).
+
+Releases up to v1.0.0 were published under the MIT licence.
