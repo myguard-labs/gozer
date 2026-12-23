@@ -61,6 +61,10 @@ grep -qx 'https://github.com/myguard-labs/gozer/releases/download/v9.8.7/gozer_9
 expect 0 "gdcc 9.8.7 (freebsd/arm64)" freebsd arm64 "$bin" gdcc
 expect 0 "gyzor 9.8.7 (openbsd/arm64)" openbsd arm64 "$bin" gyzor
 
+# sha256sum separates with two blanks; a tab is as good.
+sed 's/  /\t/' "$WWW/checksums.txt" >"$work/tabs" && mv "$work/tabs" "$WWW/checksums.txt"
+expect 0 "gozer 9.8.7 (freebsd/amd64)" freebsd amd64 "$bin"
+
 expect 2 usage:
 expect 2 usage: freebsd amd64
 expect 2 usage: windows amd64 "$bin"

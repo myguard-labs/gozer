@@ -1,3 +1,6 @@
+// Contains code ported or generated from DCC 2.3.169. The DCC notice and its
+// conditions are in LICENSE.DCC and apply to this file.
+
 package dcc
 
 import (
@@ -77,7 +80,7 @@ type ckURL struct {
 	dot1       int
 	labelStart int
 	punct      int
-	doms       int
+	doms       uint8 // wraps after 255 hosts, like the u_char in C
 	flags      byte
 	domsBuf    [domsBufSize]byte
 }
@@ -157,8 +160,7 @@ func (f *fuz1State) urlHostEnd() {
 	if u.dot2 != 0 {
 		if f.eol == -1 {
 			f.cp = u.start
-		} else {
-			length := f.cp - u.sld
+		} else if length := f.cp - u.sld; length >= 0 { // negative: the buffer was flushed inside this URL
 			copy(f.buf[u.start:u.start+length], f.buf[u.sld:u.sld+length])
 			if f.eol >= f.cp {
 				f.eol = u.start + length
@@ -208,7 +210,10 @@ func (f *fuz1State) ckURLStep(uc byte, pos *int) urlRes {
 			u.st = urlQH
 		} else if uc == '\'' {
 			u.flags = urlSQuoted
-			u.st = urlQH
+			// The C code has "st |= URL_ST_QH" here, which is 1|2: the state after
+			// the "h". So no DCC client recognises a URL in single quotes, and all
+			// its letters are summed.
+			u.st = urlT1
 		} else {
 			u.st = urlIdle
 		}
@@ -425,7 +430,9 @@ func (f *fuz1State) fuz1(bp []byte) {
 			case urlResFwd:
 			case urlResCkSpace:
 				for cp >= fuz1BufSize-urlHostMax {
-					if f.eol == -1 {
+					// eol lies past cp when "@" took back a user name that held a line
+					// end. The C code crashes on that.
+					if f.eol == -1 || f.eol > cp {
 						f.addSum(cp)
 						cp = 0
 						f.eol = -1

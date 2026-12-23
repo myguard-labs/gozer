@@ -2,11 +2,14 @@ package razor
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // DefaultHomeDirName is the conventional Razor2 home directory under $HOME.
@@ -25,6 +28,21 @@ func ResolveHome(flagHome string) string {
 		return filepath.Join(h, DefaultHomeDirName)
 	}
 	return DefaultHomeDirName
+}
+
+// validate rejects values that the identity file and the GAZOR_USER=/GAZOR_PASS=
+// lines cannot hold: both are one value per line, trimmed when read back. A server
+// that sends a newline could otherwise add settings of its own.
+func (id Identity) validate() error {
+	for _, v := range []string{id.User, id.Pass} {
+		if v == "" {
+			return errors.New("empty user or pass")
+		}
+		if strings.TrimSpace(v) != v || strings.ContainsFunc(v, unicode.IsControl) {
+			return errors.New("user or pass has control characters or surrounding spaces")
+		}
+	}
+	return nil
 }
 
 // ParseIdentityFile reads a Razor2 identity file (key=value lines, '#'
@@ -93,11 +111,12 @@ func ResolveIdentity(flagUser, flagPass, home string) *Identity {
 //
 // With an explicit out path it writes exactly there (overwriting). Otherwise it
 // writes <home>/identity, but never clobbers an existing active identity: if
-// <home>/identity already exists it writes <home>/identity-<user> instead and
-// returns that path, so a re-registration cannot destroy the current login.
+// <home>/identity already exists it writes <home>/identity-<user> instead (or
+// identity-<user>-2 and so on) and returns that path, so a re-registration cannot
+// destroy an earlier login.
 func WriteIdentityFile(home, out string, id Identity) (string, error) {
-	if id.User == "" || id.Pass == "" {
-		return "", fmt.Errorf("write identity: empty user or pass")
+	if err := id.validate(); err != nil {
+		return "", fmt.Errorf("write identity: %w", err)
 	}
 	// home/out are operator-provided (--homedir/--out, GAZOR_HOMEDIR/RAZOR_HOME),
 	// not attacker input — same trust model as the rest of this file.
@@ -116,15 +135,34 @@ func WriteIdentityFile(home, out string, id Identity) (string, error) {
 	if err := os.MkdirAll(home, 0o700); err != nil { // #nosec G301 G703 -- operator home dir
 		return "", err
 	}
-	target := filepath.Join(home, "identity")
-	if _, err := os.Stat(target); err == nil { // #nosec G304 G703 -- operator home dir
-		// active identity exists — don't clobber it
-		target = filepath.Join(home, "identity-"+sanitizeUser(id.User))
-	}
-	if err := writeFileAtomic(target, body, 0o600); err != nil { // #nosec G304 G703 -- operator path
+	return addIdentityFile(home, id.User, body)
+}
+
+// addIdentityFile saves body under the first free identity name and returns it.
+// Linking a finished temporary file fails if the name is taken, so two
+// registrations at the same time cannot overwrite each other and an interrupted
+// save leaves no empty identity behind.
+func addIdentityFile(home, user string, body []byte) (string, error) {
+	tmp, err := writeTemp(home, body, 0o600)
+	if err != nil {
 		return "", err
 	}
-	return target, nil
+	defer func() { _ = os.Remove(tmp) }()
+	base := filepath.Join(home, "identity")
+	target := base
+	for n := 1; ; n++ {
+		err := os.Link(tmp, target)
+		if err == nil {
+			return target, nil
+		}
+		if !errors.Is(err, os.ErrExist) || n > 100 {
+			return "", err
+		}
+		target = base + "-" + sanitizeUser(user)
+		if n > 1 {
+			target += "-" + strconv.Itoa(n)
+		}
+	}
 }
 
 // sanitizeUser keeps a registered username safe as a filename suffix.
@@ -143,23 +181,40 @@ func sanitizeUser(u string) string {
 // writeFileAtomic writes data to a temp file in the same directory then renames
 // it over path, so a reader never observes a half-written credential file.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".identity-*")
+	tmp, err := writeTemp(filepath.Dir(path), data, perm)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }() // no-op once renamed
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
+	}
+	return nil
+}
+
+// writeTemp writes data to a new, synced temporary file in dir and returns its name.
+func writeTemp(dir string, data []byte, perm os.FileMode) (name string, err error) {
+	tmp, err := os.CreateTemp(dir, ".identity-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if cerr := tmp.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		return "", err
 	}
 	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
+		return "", err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
+	// Without the sync a crash after the rename can leave an empty file.
+	if err := tmp.Sync(); err != nil {
+		return "", err
 	}
-	return os.Rename(tmpName, path)
+	return tmp.Name(), nil
 }

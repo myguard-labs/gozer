@@ -1,3 +1,6 @@
+// Contains code ported or generated from DCC 2.3.169. The DCC notice and its
+// conditions are in LICENSE.DCC and apply to this file.
+
 package dcc
 
 import (
@@ -235,7 +238,7 @@ func (f *fuz2State) final(url *ckURL) (Sum, bool) {
 		return Sum{}, false
 	}
 	if lp.wtotal < fuz2MinWords {
-		if url != nil && lp.wtotal+url.doms*(fuz2MinWords/2) >= fuz2MinWords {
+		if url != nil && lp.wtotal+int(url.doms)*(fuz2MinWords/2) >= fuz2MinWords {
 			if n := url.domStart - 1; n > 0 {
 				lp.md5.Write(url.domsBuf[:n])
 			}

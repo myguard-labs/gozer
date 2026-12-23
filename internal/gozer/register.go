@@ -2,15 +2,15 @@ package gozer
 
 import (
 	"fmt"
-	"strings"
+	"path/filepath"
 
 	"github.com/myguard-labs/gdcc/dcc"
 	"github.com/myguard-labs/gyzor/pyzor"
 )
 
 // PyzorRegister generates (or persists a supplied) pyzor identity and writes it
-// to the accounts file under home for every server in serversCSV (the public
-// pyzor server when empty), so gozer's pyzor client then authenticates with it.
+// to the accounts file under home for every server in serversCSV (when empty: those
+// of the servers file in home, else the public pyzor server), so gozer's pyzor client then authenticates with it.
 // It returns the saved accounts-file path, the account, and whether the key was
 // generated.
 //
@@ -23,18 +23,22 @@ func PyzorRegister(home, serversCSV, user, key, salt string) (path string, acc p
 	if user == "" {
 		return "", pyzor.Account{}, false, fmt.Errorf("pyzor register: user is required")
 	}
-	if salt == "" {
-		if s, k, ok := strings.Cut(key, ","); ok {
-			salt, key = s, k
-		}
-	}
+	salt, key = splitKey(salt, key)
 	generated = key == ""
 	if generated {
 		if salt, key, err = pyzor.GenKey(""); err != nil {
 			return "", pyzor.Account{}, false, err
 		}
 	}
-	servers := parsePyzorServers(serversCSV)
+	servers, err := parsePyzorServers(serversCSV)
+	if err != nil {
+		return "", pyzor.Account{}, false, fmt.Errorf("pyzor register: %w", err)
+	}
+	if len(servers) == 0 && home != "" { // the servers that serve will use
+		if servers, err = pyzor.ReadServers(filepath.Join(home, "servers")); err != nil {
+			return "", pyzor.Account{}, false, fmt.Errorf("pyzor register: %w", err)
+		}
+	}
 	if len(servers) == 0 {
 		servers = []pyzor.Server{pyzor.DefaultServer}
 	}

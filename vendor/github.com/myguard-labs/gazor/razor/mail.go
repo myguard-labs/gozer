@@ -25,22 +25,28 @@ var (
 	reBoundary  = regexp.MustCompile(`(?i)Content-Type: multipart.+boundary=("[^"]+"|\S+)`)
 	reContentTy = regexp.MustCompile(`(?i)^Content-Type:`)
 	reNonWS     = regexp.MustCompile(`\S`)
-	reLastLine  = regexp.MustCompile(`(?s)\n[^\n]*$`)
 )
+
+// mimeState is the running state of one splitMime walk.
+type mimeState struct {
+	parts     int  // leaf parts seen so far, capped at maxMimeParts
+	truncated bool // a limit was hit, so some content was not examined
+}
 
 // prepMail ports Razor2::String::prep_mail: split the raw message into the
 // original header block plus the preprocessed MIME body parts. reportHeaders
 // mirrors the conf flag (default true → keep full headers). ver is the
-// X-Razor2-Agent string.
-func prepMail(mail []byte, reportHeaders bool, ver string) (headers []byte, parts [][]byte) {
+// X-Razor2-Agent string. truncated reports that a MIME limit was hit, so parts
+// does not cover the whole message.
+func prepMail(mail []byte, reportHeaders bool, ver string) (headers []byte, parts [][]byte, truncated bool) {
 	origHdr, _, _ := splitHdrBody(mail)
 	origHdr = append(append([]byte{}, origHdr...), '\n') // put newline back on last header line
 
 	if ver == "" {
 		ver = "1"
 	}
-	count := 0
-	mimeparts := splitMime(mail, ver, false, 0, &count)
+	var st mimeState
+	mimeparts := splitMime(mail, ver, false, 0, &st)
 	for _, mp := range mimeparts {
 		if p := prepPart(mp, maxHeader, maxBody); p != nil {
 			parts = append(parts, p)
@@ -50,19 +56,36 @@ func prepMail(mail []byte, reportHeaders bool, ver string) (headers []byte, part
 	if !reportHeaders {
 		var hdr strings.Builder
 		hdr.WriteString("X-Razor2-Headers-Suppressed: 1\n")
-		for _, ln := range splitLF(origHdr) {
-			if hasPrefixFold(ln, "Content-") || hasPrefixFold(ln, "X-Razor2") {
-				hdr.WriteString(ln)
-				hdr.WriteByte('\n')
-			}
-		}
+		writeMIMEHeaders(&hdr, origHdr)
 		origHdr = []byte(hdr.String())
 	}
+
+	// The headers go on the wire inside a blob that ends at "\r\n.\r\n". Bodies
+	// are already LF-only; keep raw CRLFs out of the headers too, or a header
+	// line holding a lone dot would end the report early and the rest of the
+	// message would be read as protocol commands.
+	origHdr = normalizeCRLF(origHdr)
 
 	if len(origHdr) > maxOrigHdr {
 		origHdr = capWithOriglen(origHdr, "X-Razor2-Origlen-Header", maxOrigHdr)
 	}
-	return origHdr, parts
+	return origHdr, parts, st.truncated
+}
+
+// writeMIMEHeaders copies the Content-* and X-Razor2* lines of hdr to w.
+func writeMIMEHeaders(w *strings.Builder, hdr []byte) {
+	for len(hdr) > 0 {
+		ln := hdr
+		if i := bytes.IndexByte(hdr, '\n'); i >= 0 {
+			ln, hdr = hdr[:i], hdr[i+1:]
+		} else {
+			hdr = nil
+		}
+		if hasPrefixFold(ln, "Content-") || hasPrefixFold(ln, "X-Razor2") {
+			w.Write(ln)
+			w.WriteByte('\n')
+		}
+	}
 }
 
 // leafPart wraps mail as a single non-MIME leaf part (the split_mime "no valid
@@ -79,11 +102,13 @@ func leafPart(mail []byte, ver string) [][]byte {
 }
 
 // splitMime ports Razor2::String::split_mime. recursive is false at the top
-// level; depth tracks nesting and count the running leaf-part total, both
-// bounded (maxMimeDepth/maxMimeParts) against nesting/part-bomb messages.
-// Returns one entry per leaf MIME part, each "headers\n\nbody".
-func splitMime(mail []byte, ver string, recursive bool, depth int, count *int) [][]byte {
+// level; depth tracks nesting and st the running leaf-part total, both bounded
+// (maxMimeDepth/maxMimeParts) against nesting/part-bomb messages. Hitting either
+// bound sets st.truncated. Returns one entry per leaf MIME part, each
+// "headers\n\nbody".
+func splitMime(mail []byte, ver string, recursive bool, depth int, st *mimeState) [][]byte {
 	if depth > maxMimeDepth {
+		st.truncated = true
 		return leafPart(mail, ver) // too deeply nested: stop recursing, treat as a leaf
 	}
 	hdr, body, hasBlank := splitHdrBody(mail)
@@ -101,12 +126,7 @@ func splitMime(mail []byte, ver string, recursive bool, depth int, count *int) [
 
 	merged := reFold.ReplaceAll(hdr, nil) // merge folded header lines
 	var trimmed strings.Builder
-	for _, ln := range splitLF(merged) {
-		if hasPrefixFold(ln, "Content-") || hasPrefixFold(ln, "X-Razor2") {
-			trimmed.WriteString(ln)
-			trimmed.WriteByte('\n')
-		}
-	}
+	writeMIMEHeaders(&trimmed, merged)
 	trimmedHdr := trimmed.String()
 
 	boundary := ""
@@ -129,17 +149,16 @@ func splitMime(mail []byte, ver string, recursive bool, depth int, count *int) [
 	// regexp.MustCompile rejects (perl's \Q\E quotemeta does not). The separator
 	// is \n--<boundary>\r*\n; the closing one is \n--<boundary>--.
 	body = trimLastBoundary(body, boundary) // trash last boundary + epilogue
-	if hasLeadingBoundary(body, boundary) {
-		body = append([]byte("garbage\n"), body...) // RFC-noncompliant leading boundary
-	}
 
 	var tmpparts [][]byte
-	if !bytes.Contains(body, []byte("--"+boundary)) {
-		tmpparts = [][]byte{[]byte("garbage"), body}
-	} else {
-		tmpparts = splitOnBoundary(body, boundary)
-	}
-	if len(tmpparts) > 0 {
+	if n := leadingBoundary(body, boundary); n > 0 {
+		// RFC-noncompliant leading boundary: there is no preamble to drop. Perl
+		// prepends "garbage\n" to create one; skipping the delimiter by offset
+		// gives the same parts without copying the body at every nesting level.
+		tmpparts = splitOnBoundary(body[n:], boundary)
+	} else if !bytes.Contains(body, []byte("--"+boundary)) {
+		tmpparts = [][]byte{body}
+	} else if tmpparts = splitOnBoundary(body, boundary); len(tmpparts) > 0 {
 		tmpparts = tmpparts[1:] // trash preamble (up to first boundary)
 	}
 
@@ -148,11 +167,12 @@ func splitMime(mail []byte, ver string, recursive bool, depth int, count *int) [
 		if !reNonWS.Match(tp) {
 			continue // whitespace-only part
 		}
-		if *count >= maxMimeParts {
+		if st.parts >= maxMimeParts {
+			st.truncated = true
 			break // part-count cap reached; drop the rest
 		}
-		*count++
-		out = append(out, splitMime(tp, ver, true, depth+1, count)...)
+		st.parts++
+		out = append(out, splitMime(tp, ver, true, depth+1, st)...)
 	}
 	return out
 }
@@ -193,13 +213,20 @@ func origlenLine(field string, n int) string {
 	return field + ": " + strconv.Itoa(n) + "\n"
 }
 
-// capWithOriglen prepends the origlen header, then truncates to max removing the
-// last incomplete line (Core.pm / prep_part / prep_mail truncation idiom).
+// capWithOriglen prepends the origlen header, then truncates to max and removes
+// the last line's text (Core.pm / prep_part / prep_mail truncation idiom). It
+// matches perl s/([^\n]+)$//s exactly: the newline before that text stays, and a
+// cut that lands right after a newline still blanks the line it ended.
 func capWithOriglen(hdr []byte, field string, max int) []byte {
 	out := append([]byte(origlenLine(field, len(hdr))), hdr...)
 	if len(out) > max {
 		out = out[:max]
-		out = reLastLine.ReplaceAll(out, nil) // remove last, incomplete line
+		end := len(out)
+		if out[end-1] == '\n' {
+			end--
+		}
+		start := bytes.LastIndexByte(out[:end], '\n') + 1
+		out = append(out[:start], out[end:]...)
 	}
 	return out
 }
@@ -237,8 +264,6 @@ func enBase64Doit(text []byte) []byte {
 
 // --- small helpers ---
 
-func splitLF(b []byte) []string { return strings.Split(string(b), "\n") }
-
 // trimLastBoundary cuts the body at the first "\n--<boundary>--" (the closing
 // delimiter), discarding it and the epilogue. Mirrors perl's
 // s/\n\Q--$boundary--\E.*$//s.
@@ -250,18 +275,22 @@ func trimLastBoundary(body []byte, boundary string) []byte {
 	return body
 }
 
-// hasLeadingBoundary reports whether body begins with "--<boundary>\r*\n"
-// (a non-RFC-compliant leading delimiter). Mirrors perl /^\Q--$boundary\E\r*\n/.
-func hasLeadingBoundary(body []byte, boundary string) bool {
+// leadingBoundary returns the length of a leading "--<boundary>\r*\n" delimiter
+// (non-RFC-compliant), or 0 if body does not begin with one. Mirrors perl
+// /^\Q--$boundary\E\r*\n/.
+func leadingBoundary(body []byte, boundary string) int {
 	pre := []byte("--" + boundary)
 	if !bytes.HasPrefix(body, pre) {
-		return false
+		return 0
 	}
 	k := len(pre)
 	for k < len(body) && body[k] == '\r' {
 		k++
 	}
-	return k < len(body) && body[k] == '\n'
+	if k < len(body) && body[k] == '\n' {
+		return k + 1
+	}
+	return 0
 }
 
 // splitOnBoundary splits body on every "\n--<boundary>\r*\n" delimiter, with
@@ -296,6 +325,6 @@ func splitOnBoundary(body []byte, boundary string) [][]byte {
 	return out
 }
 
-func hasPrefixFold(s, p string) bool {
-	return len(s) >= len(p) && strings.EqualFold(s[:len(p)], p)
+func hasPrefixFold(s []byte, p string) bool {
+	return len(s) >= len(p) && strings.EqualFold(string(s[:len(p)]), p)
 }

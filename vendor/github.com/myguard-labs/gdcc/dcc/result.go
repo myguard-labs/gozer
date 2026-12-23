@@ -11,8 +11,8 @@ type CkCount struct {
 }
 
 // IsMany reports the DCC "many" sentinel — a checksum so widely reported the
-// server stopped counting (>= 16,777,200).
-func (c CkCount) IsMany() bool { return c.Cur >= dccTgtsTooMany && c.Cur <= dccTgtsMask }
+// server stopped counting (16,777,200). The values above it are not counts.
+func (c CkCount) IsMany() bool { return c.Cur == dccTgtsTooMany }
 
 // IsWhite reports the server whitelisting this checksum as certified not spam.
 func (c CkCount) IsWhite() bool { return c.Cur == dccTgtsOK || c.Cur == dccTgtsOK2 }
@@ -26,14 +26,15 @@ func isBodyType(t CkType) bool { return t >= CkBody && t <= CkFuz2 }
 
 // BodyCount returns the largest body-checksum (Body/Fuz1/Fuz2) current count
 // and whether any body checksum was present. This is the number DCC's spam
-// decision rides on. "Many" reads as the sentinel value.
+// decision rides on. "Many" reads as the sentinel value; the whitelist markers
+// above it are not counts and are skipped, as in the C client.
 func (r Result) BodyCount() (uint32, bool) {
 	var max uint32
 	var have bool
 	for _, c := range r.Counts {
 		if isBodyType(c.Type) {
 			have = true
-			if c.Cur > max {
+			if c.Cur > max && c.Cur <= dccTgtsTooMany {
 				max = c.Cur
 			}
 		}
@@ -41,14 +42,23 @@ func (r Result) BodyCount() (uint32, bool) {
 	return max, have
 }
 
-// Whitelisted reports whether the server certified any body checksum not spam.
+// Whitelisted reports whether the server certified the message not spam. As in
+// the C client's default settings only the sender checksums (IP, env_From, From)
+// can do that, and a half certification counts only when there are two.
 func (r Result) Whitelisted() bool {
+	halves := 0
 	for _, c := range r.Counts {
-		if isBodyType(c.Type) && c.IsWhite() {
+		if c.Type != CkIP && c.Type != CkEnvFrom && c.Type != CkFrom {
+			continue
+		}
+		switch c.Cur {
+		case dccTgtsOK:
 			return true
+		case dccTgtsOK2:
+			halves++
 		}
 	}
-	return false
+	return halves >= 2
 }
 
 // Action is the coarse verdict for the gozer shim.
@@ -56,7 +66,7 @@ type Action int
 
 const (
 	ActionUnknown Action = iota // no opinion
-	ActionAccept                // server whitelisted the body
+	ActionAccept                // server whitelisted the sender
 	ActionReject                // a body checksum is "many"/bulk
 )
 

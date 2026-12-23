@@ -52,6 +52,7 @@ func benchServe(b *testing.B, maxConc int, backendDelay time.Duration, hitRatio 
 		srv.ServeHTTP(w, mustPost(hot[i]))
 	}
 
+	eng.calls.Store(0)
 	b.ResetTimer()
 	b.ReportAllocs()
 	var uniq atomic.Int64
@@ -98,7 +99,6 @@ func (r *respRecorder) WriteHeader(c int)           { r.code = c }
 func mustPost(body []byte) *http.Request {
 	req, _ := http.NewRequest(http.MethodPost, "/check", strings.NewReader(string(body)))
 	req.Header.Set("Authorization", "Bearer t")
-	req.Header.Set("Content-Length", fmt.Sprintf("%d", len(body))) // handlePost reads the header
 	req.ContentLength = int64(len(body))
 	req.Body = io.NopCloser(strings.NewReader(string(body)))
 	return req

@@ -2,6 +2,8 @@ package gozer
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -71,35 +73,61 @@ func DefaultReport() ReportResult { return ReportResult{} }
 // Backends runs the three collaborative-filter networks, all in-process:
 // gazor (Razor), gyzor (Pyzor) and gdcc (DCC). A nil logf is tolerated.
 type Backends struct {
-	cfg     *Config
-	pyzor   *pyzor.Client
-	dcc     *dcc.Client
-	ident   *razor.Identity // nil => report/revoke unavailable for razor
-	logf    func(string, ...any)
-	metrics *Metrics // optional; nil-safe (counts per-backend errors)
+	cfg       *Config
+	pyzor     *pyzor.Client
+	dcc       *dcc.Client
+	discovery []string        // razor discovery servers; nil => Razor2 default
+	ident     *razor.Identity // nil => report/revoke unavailable for razor
+	logf      func(string, ...any)
+	metrics   *Metrics // counts errors; nil for none
 }
 
 // NewBackends wires the pyzor client (servers/accounts loaded from PyzorHome)
 // and the razor identity (if configured). logf is the always-on logger: backend
 // errors are always logged through it; gazor/gyzor are pointed at it too and
 // emit their own per-operation debug lines only when cfg.Verbose is set.
-func NewBackends(cfg *Config, logf func(string, ...any)) *Backends {
+//
+// A server list or account in cfg that cannot be used is an error: falling back to
+// another server or to anonymous would send mail data where nobody asked for. A
+// broken file in PyzorHome only takes Pyzor out of action.
+func NewBackends(cfg *Config, logf func(string, ...any), m *Metrics) (*Backends, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	b := &Backends{cfg: cfg, logf: logf}
-	b.pyzor = pyzor.New(pyzor.Config{
-		Home:    cfg.PyzorHome,
-		Servers: parsePyzorServers(cfg.PyzorServers), // GYZOR_SERVERS DNS-bypass; nil => homedir/default
-		Timeout: cfg.BackendTimeout,
-		Verbose: cfg.Verbose,
-		Log:     func(line string) { logf("%s", line) },
-	})
+	pyzorServers, err := parsePyzorServers(cfg.PyzorServers) // nil => homedir/default
+	if err != nil {
+		return nil, fmt.Errorf("pyzor servers: %w", err)
+	}
+	dccServers, err := parseDCCServers(cfg.DCCServers) // nil => the public pool
+	if err != nil {
+		return nil, fmt.Errorf("DCC servers: %w", err)
+	}
+	account, err := pyzorAccount(cfg)
+	if err != nil {
+		return nil, err
+	}
+	b := &Backends{cfg: cfg, logf: logf, metrics: m, discovery: splitCommaList(cfg.RazorDiscovery)}
+	pyzorCfg := pyzor.Config{
+		Servers:        pyzorServers,
+		DefaultAccount: account,
+		Timeout:        cfg.BackendTimeout,
+		Verbose:        cfg.Verbose,
+		Log:            func(line string) { logf("%s", line) },
+	}
+	// Validates the account; the files come after it.
+	if _, err := pyzor.Open(pyzorCfg); err != nil {
+		return nil, fmt.Errorf("pyzor account: %w", err)
+	}
+	pyzorCfg.Home = cfg.PyzorHome
+	if b.pyzor, err = pyzor.Open(pyzorCfg); err != nil {
+		logf("pyzor is OFF until this is repaired and gozer restarted: %v", err)
+		b.pyzor = pyzor.New(pyzorCfg) // fails every operation
+	}
 	// DCC identity: explicit env id/pass win, else DCC_IDS / /var/dcc/ids, else
 	// anonymous. Servers default to the public pool when DCC_SERVERS is empty.
 	id := dcc.ResolveIdentity(cfg.DCCClientID, cfg.DCCClientPass)
 	b.dcc = &dcc.Client{
-		Servers:  parseDCCServers(cfg.DCCServers),
+		Servers:  dccServers,
 		ClientID: id.ClientID,
 		Password: id.Password,
 		Timeout:  cfg.BackendTimeout,
@@ -109,7 +137,31 @@ func NewBackends(cfg *Config, logf func(string, ...any)) *Backends {
 	if cfg.RazorUser != "" && cfg.RazorPass != "" {
 		b.ident = &razor.Identity{User: cfg.RazorUser, Pass: cfg.RazorPass}
 	}
-	return b
+	return b, nil
+}
+
+// pyzorAccount is the account of GYZOR_USER, GYZOR_KEY and GYZOR_SALT, if any.
+func pyzorAccount(cfg *Config) (pyzor.Account, error) {
+	if cfg.PyzorUser == "" && cfg.PyzorKey == "" {
+		return pyzor.Account{}, nil
+	}
+	if cfg.PyzorUser == "" || cfg.PyzorKey == "" {
+		return pyzor.Account{}, errors.New("pyzor account: GYZOR_USER and GYZOR_KEY go together")
+	}
+	salt, key := splitKey(cfg.PyzorSalt, cfg.PyzorKey)
+	return pyzor.Account{Username: cfg.PyzorUser, Salt: salt, Key: key}, nil
+}
+
+// splitKey takes apart the combined "salt,key" of an accounts file. A salt given
+// separately wins.
+func splitKey(salt, key string) (string, string) {
+	if s, k, ok := strings.Cut(key, ","); ok {
+		key = k
+		if salt == "" {
+			salt = s
+		}
+	}
+	return salt, key
 }
 
 // HasRazorIdentity reports whether report/revoke can reach razor.
@@ -120,7 +172,7 @@ func (b *Backends) HasRazorIdentity() bool { return b.ident != nil }
 // client logs through gozer's logger (errors always; debug when Verbose).
 func (b *Backends) razorClient() *razor.Client {
 	return &razor.Client{
-		Discoveries: splitCommaList(b.cfg.RazorDiscovery), // GAZOR_DISCOVERY DNS-bypass; nil => Razor2 default
+		Discoveries: b.discovery, // GAZOR_DISCOVERY DNS-bypass
 		Timeout:     b.cfg.BackendTimeout,
 		MinCf:       b.cfg.MinCf,
 		Ident:       b.ident,
@@ -149,7 +201,7 @@ func (b *Backends) Report(msg []byte) ReportResult {
 	b.runParallel(
 		func() { r.DCC = b.reportDCC(msg) },
 		func() { r.Razor = b.reportRazor(msg) },
-		func() { r.Pyzor = b.pyzor.Report(msg) },
+		func() { r.Pyzor = b.tellPyzor(b.pyzor.ReportContext, msg) },
 	)
 	return r
 }
@@ -160,7 +212,7 @@ func (b *Backends) Revoke(msg []byte) ReportResult {
 	var r ReportResult // r.DCC stays nil -> JSON null
 	b.runParallel(
 		func() { r.Razor = b.revokeRazor(msg) },
-		func() { r.Pyzor = b.pyzor.Whitelist(msg) },
+		func() { r.Pyzor = b.tellPyzor(b.pyzor.WhitelistContext, msg) },
 	)
 	return r
 }
@@ -194,70 +246,57 @@ func (b *Backends) reportDCC(msg []byte) *bool {
 	ctx, cancel := b.opCtx()
 	defer cancel()
 	ok := b.dcc.ReportContext(ctx, msg) == nil // gdcc logs the error itself
+	if !ok {
+		b.metrics.backendError("dcc")
+	}
 	return &ok
 }
 
 // parseDCCServers turns "h1,h2:6277,[::1]:6277" into gdcc servers. Empty -> nil
 // (gdcc then uses the public anonymous pool).
-func parseDCCServers(spec string) []dcc.Server {
-	spec = strings.TrimSpace(spec)
-	if spec == "" {
-		return nil
-	}
+func parseDCCServers(spec string) ([]dcc.Server, error) {
 	var out []dcc.Server
-	for _, item := range strings.Split(spec, ",") {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			continue
+	for _, item := range splitCommaList(spec) {
+		s, err := pyzor.ParseServer(withPort(item, dccPort))
+		if err != nil {
+			return nil, err
 		}
-		host, port := item, 0
-		if h, p, err := net.SplitHostPort(item); err == nil {
-			host = h
-			if n, err := strconv.Atoi(p); err == nil {
-				port = n
-			}
-		} else if strings.HasPrefix(item, "[") && strings.HasSuffix(item, "]") {
-			host = item[1 : len(item)-1]
-		}
-		out = append(out, dcc.Server{Host: host, Port: port})
+		out = append(out, dcc.Server{Host: s.Host, Port: s.Port})
 	}
-	return out
+	return out, nil
 }
 
 // parsePyzorServers turns "h1:24441,h2" into gyzor servers. Empty -> nil (gyzor
 // then uses the PyzorHome servers file or the public default).
-func parsePyzorServers(spec string) []pyzor.Server {
-	spec = strings.TrimSpace(spec)
-	if spec == "" {
-		return nil
-	}
+func parsePyzorServers(spec string) ([]pyzor.Server, error) {
 	var out []pyzor.Server
-	for _, item := range strings.Split(spec, ",") {
-		item = strings.TrimSpace(item)
-		if item == "" {
-			continue
+	for _, item := range splitCommaList(spec) {
+		s, err := pyzor.ParseServer(withPort(item, pyzor.DefaultServer.Port))
+		if err != nil {
+			return nil, err
 		}
-		host, port := item, pyzor.DefaultServer.Port
-		if h, p, err := net.SplitHostPort(item); err == nil {
-			host = h
-			if n, err := strconv.Atoi(p); err == nil {
-				port = n
-			}
-		} else if strings.HasPrefix(item, "[") && strings.HasSuffix(item, "]") {
-			host = item[1 : len(item)-1]
-		}
-		out = append(out, pyzor.Server{Host: host, Port: port})
+		out = append(out, s)
 	}
-	return out
+	return out, nil
+}
+
+const dccPort = 6277
+
+// withPort adds the default port to a server without one: a name, an IPv4 address,
+// or an IPv6 address with or without brackets.
+func withPort(server string, port int) string {
+	host := server
+	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
+		host = server[1 : len(server)-1]
+	} else if strings.Contains(server, ":") && net.ParseIP(server) == nil {
+		return server
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // splitCommaList splits a comma list into trimmed non-empty entries (nil when
 // empty), for the gazor Discoveries DNS-bypass list.
 func splitCommaList(spec string) []string {
-	spec = strings.TrimSpace(spec)
-	if spec == "" {
-		return nil
-	}
 	var out []string
 	for _, item := range strings.Split(spec, ",") {
 		if item = strings.TrimSpace(item); item != "" {
@@ -287,6 +326,7 @@ func (b *Backends) reportRazor(msg []byte) bool {
 	ctx, cancel := b.opCtx()
 	defer cancel()
 	if err := b.razorClient().ReportContext(ctx, msg); err != nil {
+		b.metrics.backendError("razor")
 		return false // gazor already logged the error
 	}
 	return true
@@ -299,6 +339,7 @@ func (b *Backends) revokeRazor(msg []byte) bool {
 	ctx, cancel := b.opCtx()
 	defer cancel()
 	if err := b.razorClient().RevokeContext(ctx, msg); err != nil {
+		b.metrics.backendError("razor")
 		return false // gazor already logged the error
 	}
 	return true
@@ -310,7 +351,9 @@ func (b *Backends) checkPyzor(msg []byte) (PyzorResult, bool) {
 	// gyzor aggregates across servers (Count/Whitelist are the max across
 	// successful servers, the pyzor-correct semantics) and degrades to zero on
 	// unreachable servers, so there is no error path here.
-	res := b.pyzor.Check(msg)
+	ctx, cancel := b.opCtx()
+	defer cancel()
+	res := b.pyzor.CheckContext(ctx, msg)
 	if !res.AllOK() {
 		// Incomplete evidence: reference Pyzor requires every configured server
 		// to answer before a count is authoritative. Return a zero score rather
@@ -319,6 +362,18 @@ func (b *Backends) checkPyzor(msg []byte) (PyzorResult, bool) {
 		return PyzorResult{}, false
 	}
 	return PyzorResult{Count: res.Count, WL: res.Whitelist}, true
+}
+
+// tellPyzor reports or whitelists a message. A message without text has no digest;
+// that is not an error of the network.
+func (b *Backends) tellPyzor(tell func(context.Context, []byte) error, msg []byte) bool {
+	ctx, cancel := b.opCtx()
+	defer cancel()
+	err := tell(ctx, msg)
+	if err != nil && !errors.Is(err, pyzor.ErrNoDigest) {
+		b.metrics.backendError("pyzor")
+	}
+	return err == nil
 }
 
 // runParallel runs fns concurrently and waits for all to finish. Each fn is
@@ -346,7 +401,9 @@ func (b *Backends) runGuarded(fn func()) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			b.logf("backend panic recovered (fail-open): %v", rec)
-			b.metrics.inc(&b.metrics.errorTotal)
+			if b.metrics != nil {
+				b.metrics.inc(&b.metrics.errorTotal)
+			}
 		}
 	}()
 	fn()

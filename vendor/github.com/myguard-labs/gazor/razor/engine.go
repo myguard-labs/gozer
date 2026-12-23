@@ -24,9 +24,9 @@ func vr4Signature(text []byte, ep4 string) string {
 
 // vr8Signature ports Razor2::Engine::VR8::signature: compute the Whiplash hex
 // signatures (one per extracted URL host), then razor-base64 each. Returns nil
-// if Whiplash found no hosts.
-func vr8Signature(text string) []string {
-	hexSigs := Whiplash(text)
+// if Whiplash found no hosts. max limits the number of signatures.
+func vr8Signature(text string, max int) []string {
+	hexSigs := whiplash(text, max)
 	if len(hexSigs) == 0 {
 		return nil
 	}

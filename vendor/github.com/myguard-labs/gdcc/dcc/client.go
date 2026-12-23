@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -46,10 +48,10 @@ func (s Server) port() int {
 // Client talks to DCC servers. The zero value is usable: it queries the public
 // anonymous pool. Mirror of the gazor/gyzor Client shape.
 type Client struct {
-	Servers  []Server      // default: {DefaultServer, 6277}
+	Servers  []Server      // default: DefaultServers
 	ClientID uint32        // 1 = anonymous (default)
 	Password string        // for authenticated client-ids; empty = anonymous
-	Timeout  time.Duration // total per-server budget; default 5s
+	Timeout  time.Duration // total budget of one operation, DNS included; default 5s
 	Verbose  bool          // log debug lines via Log
 	Log      func(string)  // log sink; nil → stderr. Errors always logged.
 
@@ -75,20 +77,35 @@ type addrEntry struct {
 // resolve returns a (cached) UDP address for srv. A cached entry is reused until
 // addrTTL elapses; resolution failures are not cached. The cache is safe for the
 // shared Client used in gozer serve mode.
-func (c *Client) resolve(srv Server) (*net.UDPAddr, error) {
+func (c *Client) resolve(ctx context.Context, srv Server) (*net.UDPAddr, error) {
 	now := time.Now()
 	c.addrMu.Lock()
-	if e, ok := c.addrCache[srv]; ok && now.Before(e.exp) {
-		c.addrMu.Unlock()
+	e, ok := c.addrCache[srv]
+	c.addrMu.Unlock()
+	if ok && now.Before(e.exp) {
 		return e.addr, nil
 	}
-	c.addrMu.Unlock()
-
-	key := net.JoinHostPort(srv.Host, fmt.Sprint(srv.port()))
-	addr, err := net.ResolveUDPAddr("udp", key)
-	if err != nil {
+	if srv.port() < 1 || srv.port() > 65535 {
+		return nil, fmt.Errorf("invalid port %d", srv.port())
+	}
+	var ips []netip.Addr
+	if ip, err := netip.ParseAddr(srv.Host); err == nil {
+		ips = []netip.Addr{ip} // the resolver would drop the zone of fe80::1%eth0
+	} else if ips, err = lookupIP(ctx, "ip", srv.Host); err != nil {
 		return nil, err
 	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no address for %s", srv.Host)
+	}
+	// Prefer IPv4, as net.ResolveUDPAddr does.
+	ip := ips[0].Unmap()
+	for _, a := range ips {
+		if a.Unmap().Is4() {
+			ip = a.Unmap()
+			break
+		}
+	}
+	addr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, uint16(srv.port()))) // #nosec G115 -- checked above
 	c.addrMu.Lock()
 	if c.addrCache == nil {
 		c.addrCache = make(map[Server]addrEntry)
@@ -97,6 +114,9 @@ func (c *Client) resolve(srv Server) (*net.UDPAddr, error) {
 	c.addrMu.Unlock()
 	return addr, nil
 }
+
+// lookupIP is replaced in tests.
+var lookupIP = net.DefaultResolver.LookupNetIP
 
 // invalidateAddr drops a cached address after a connection/I/O failure so the
 // next attempt re-resolves immediately instead of reusing a stale entry for the
@@ -139,7 +159,7 @@ func (c *Client) sender() (uint32, []byte) {
 	if id == dccIDAnon || c.Password == "" {
 		return dccIDAnon, nil
 	}
-	return id, passwd16(c.Password)
+	return id, signingKey(c.Password)
 }
 
 func (c *Client) timeout() time.Duration {
@@ -181,6 +201,9 @@ func (c *Client) CheckContext(ctx context.Context, msg []byte) (Result, error) {
 	return c.send(ctx, opQuery, 0, cks)
 }
 
+// Many is the count of a message that is certainly bulk ("many" in DCC headers).
+const Many = dccTgtsTooMany
+
 // Report submits the message's checksums to the DCC servers, incrementing the
 // counts by recipients (default 1). Use ReportN for a specific recipient count.
 func (c *Client) Report(msg []byte) error {
@@ -192,7 +215,8 @@ func (c *Client) ReportContext(ctx context.Context, msg []byte) error {
 	return c.ReportNContext(ctx, msg, 1)
 }
 
-// ReportN reports the message as received by n recipients.
+// ReportN reports the message as received by n recipients: at most 2000, or Many
+// for a message known to be bulk.
 func (c *Client) ReportN(msg []byte, n uint32) error {
 	return c.ReportNContext(context.Background(), msg, n)
 }
@@ -201,6 +225,13 @@ func (c *Client) ReportN(msg []byte, n uint32) error {
 func (c *Client) ReportNContext(ctx context.Context, msg []byte, n uint32) error {
 	if n == 0 {
 		n = 1
+	}
+	// Servers do not answer a report with a higher count.
+	switch {
+	case n == Many:
+		n = 1 | dccTgtsSpam // as dccproc -t many sends it
+	case n > dccTgtsRptMax:
+		return fmt.Errorf("dcc: cannot report %d recipients, the limit is %d", n, dccTgtsRptMax)
 	}
 	cks := Checksums(msg)
 	_, err := c.send(ctx, opReport, n, cks)
@@ -222,87 +253,87 @@ func (c *Client) send(ctx context.Context, op int, tgts uint32, cks []Checksum) 
 		r: atomic.AddUint32(&c.rid, 1),
 	}
 
+	// One deadline for the whole operation: DNS, retransmissions and failover.
+	ctx, cancel := context.WithTimeout(ctx, c.timeout())
+	defer cancel()
+
+	q := request{op: op, sender: sender, nums: nums, tgts: tgts, cks: cks, passwd: passwd, n: n}
 	servers := c.servers()
-
-	// One TOTAL operation deadline: Timeout (or ctx's earlier deadline) bounds
-	// the whole call, not each server attempt — so sequential report failover
-	// across N silent servers can no longer take N*Timeout.
-	deadline := time.Now().Add(c.timeout())
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-
-	// Reports must reach a single server: the inter-server flooding algorithm
-	// dedups by (sender,h,p,r), and racing a report to several servers would be
-	// counted as separate copies. So reports go sequentially, advancing only
-	// when a server gives no answer at all. Queries are safe to race for
-	// resilience against a slow/dead first server.
-	if op == opQuery && len(servers) > 1 {
-		return c.parallelQuery(ctx, deadline, servers, op, sender, nums, tgts, cks, passwd, n)
-	}
-
-	var lastErr error
-	for i, srv := range servers {
-		// Split the remaining budget across the servers still to try, so the
-		// first dead server cannot consume the whole deadline.
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			break
-		}
-		attemptDeadline := time.Now().Add(remaining / time.Duration(len(servers)-i))
-		counts, err := c.exchange(ctx, nil, srv, op, sender, nums, tgts, cks, passwd, n, attemptDeadline)
-		if err == nil {
-			return c.buildResult(cks, counts), nil
-		}
-		c.vlogf("server %s: %v", srv.Host, err)
-		lastErr = err
-		if ctx.Err() != nil {
-			break
+	var counts []answerCount
+	var err error
+	if op == opReport && len(servers) > 1 {
+		// A report must reach a single server: servers pass reports on to each
+		// other, so every server that hears it counts it again. Silence does not
+		// prove that a report was lost. A harmless query therefore finds the first
+		// server that answers, and only that one gets the report.
+		probe := q
+		probe.op, probe.tgts = opQuery, 0
+		probe.nums.r = atomic.AddUint32(&c.rid, 1)
+		var srv Server
+		if srv, _, err = c.race(ctx, servers, probe); err == nil {
+			servers = []Server{srv}
 		}
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("dcc: no servers configured")
+	if err == nil {
+		_, counts, err = c.race(ctx, servers, q)
 	}
-	c.logf("query failed: %v", lastErr)
-	return Result{}, lastErr
+	if err != nil {
+		c.logf("%s failed: %v", opName(op), err)
+		return Result{}, err
+	}
+	return c.buildResult(cks, counts), nil
 }
 
-// parallelQuery races a query across all servers and returns the first valid
-// answer, signalling the losing goroutines to stop.
-func (c *Client) parallelQuery(ctx context.Context, deadline time.Time, servers []Server, op int, sender uint32, nums opNums, tgts uint32, cks []Checksum, passwd []byte, n uint32) (Result, error) {
+// request is one operation, the same for every server it is sent to.
+type request struct {
+	op     int
+	sender uint32
+	nums   opNums
+	tgts   uint32
+	cks    []Checksum
+	passwd []byte
+	n      uint32 // reportable checksums in cks
+}
+
+// race sends q to all servers at once and returns the first valid answer and who
+// gave it. The other exchanges are stopped.
+func (c *Client) race(ctx context.Context, servers []Server, q request) (Server, []answerCount, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	type res struct {
+		srv    Server
 		counts []answerCount
 		err    error
 	}
-	stop := make(chan struct{})
 	out := make(chan res, len(servers))
 	for _, srv := range servers {
-		go func(srv Server) {
-			counts, err := c.exchange(ctx, stop, srv, op, sender, nums, tgts, cks, passwd, n, deadline)
-			out <- res{counts, err}
-		}(srv)
+		go func() {
+			counts, err := c.exchange(ctx, srv, q)
+			out <- res{srv, counts, err}
+		}()
 	}
-
 	var lastErr error
-	for i := 0; i < len(servers); i++ {
+	for range servers {
 		r := <-out
 		if r.err == nil {
-			close(stop) // tell the losers to quit; buffered out absorbs them
-			return c.buildResult(cks, r.counts), nil
+			return r.srv, r.counts, nil
 		}
-		lastErr = r.err
+		c.vlogf("server %s: %v", r.srv.Host, r.err)
+		// What a server said tells more than another server's silence.
+		if lastErr == nil || !errors.Is(r.err, errNoAnswer) {
+			lastErr = r.err
+		}
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("dcc: no servers configured")
-	}
-	c.logf("query failed: %v", lastErr)
-	return Result{}, lastErr
+	return Server{}, nil, lastErr
 }
 
+// errNoAnswer marks an exchange in which the server stayed silent.
+var errNoAnswer = errors.New("no answer in time")
+
 // exchange handles one server: resolve, send, retransmit with exponential
-// backoff up to maxXmits, and wait for a matching answer within the budget.
-func (c *Client) exchange(ctx context.Context, stop <-chan struct{}, srv Server, op int, sender uint32, nums opNums, tgts uint32, cks []Checksum, passwd []byte, n uint32, deadline time.Time) ([]answerCount, error) {
-	raddr, err := c.resolve(srv)
+// backoff up to maxXmits, and wait for a matching answer until ctx ends.
+func (c *Client) exchange(ctx context.Context, srv Server, q request) ([]answerCount, error) {
+	raddr, err := c.resolve(ctx, srv)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", srv.Host, err)
 	}
@@ -312,109 +343,84 @@ func (c *Client) exchange(ctx context.Context, stop <-chan struct{}, srv Server,
 		return nil, fmt.Errorf("dial %s: %w", srv.Host, err)
 	}
 	defer conn.Close()
+	// Closing the socket ends a blocked read at once.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
-	// Unblock an in-flight UDP read promptly when ctx is cancelled, even with no
-	// ctx deadline: a watcher trips the read deadline so readAnswer returns and
-	// the loop observes ctx.Done() instead of waiting out the bounded read.
-	if done := ctx.Done(); done != nil {
-		watchStop := make(chan struct{})
-		defer close(watchStop)
-		go func() {
-			select {
-			case <-done:
-				_ = conn.SetReadDeadline(time.Now())
-			case <-watchStop:
-			}
-		}()
-	}
-
-	pkt := buildQuery(op, sender, nums, tgts, cks, passwd)
-	// Retransmit cadence keys off Timeout; the hard stop is the passed deadline
-	// (the shared total-operation budget), not a fresh per-attempt timeout.
+	pkt := buildQuery(q.op, q.sender, q.nums, q.tgts, q.cks, q.passwd)
 	backoff := c.timeout() / (1 << maxXmits)
 	if backoff < 50*time.Millisecond {
 		backoff = 50 * time.Millisecond
 	}
 
-	for xmit := 0; xmit < maxXmits; xmit++ {
-		select {
-		case <-stop:
-			return nil, errStopped
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-
-		nums.t++
-		binary.BigEndian.PutUint32(pkt[20:24], nums.t)
-		signPacket(pkt, passwd)
+	badSig := false
+	for xmit := 0; xmit < maxXmits && ctx.Err() == nil; xmit++ {
+		q.nums.t++
+		binary.BigEndian.PutUint32(pkt[20:24], q.nums.t)
+		signPacket(pkt, q.passwd)
 
 		if _, err := conn.Write(pkt); err != nil {
+			if ctx.Err() != nil {
+				break
+			}
 			c.invalidateAddr(srv)
-			return nil, fmt.Errorf("send: %w", err)
+			return nil, fmt.Errorf("send to %s: %w", srv.Host, err)
 		}
-		c.vlogf("%s xmit %d to %s (%d checksums)", opName(op), xmit+1, srv.Host, n)
+		c.vlogf("%s xmit %d to %s (%d checksums)", opName(q.op), xmit+1, srv.Host, q.n)
 
-		waitUntil := time.Now().Add(backoff)
-		if waitUntil.After(deadline) {
-			waitUntil = deadline
-		}
-		counts, err := c.readAnswer(ctx, stop, conn, n, nums, passwd, waitUntil)
+		counts, bad, err := readAnswer(conn, q, time.Now().Add(backoff))
+		badSig = badSig || bad
 		if err == nil {
 			return counts, nil
 		}
-		if err != errTimeout {
-			return nil, err
-		}
-		if !time.Now().Before(deadline) {
+		if ctx.Err() != nil {
 			break
+		}
+		if !errors.Is(err, errTimeout) {
+			var opErr *net.OpError
+			if errors.As(err, &opErr) {
+				c.invalidateAddr(srv)
+			}
+			return nil, fmt.Errorf("%s: %w", srv.Host, err)
 		}
 		backoff *= 2
 	}
-	return nil, fmt.Errorf("no answer from %s before deadline", srv.Host)
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		return nil, ctx.Err()
+	case badSig:
+		return nil, fmt.Errorf("%s: %w; check the client-id and password", srv.Host, errBadSig)
+	case len(q.passwd) != 0:
+		// A real server says nothing to a client with a bad signature.
+		return nil, fmt.Errorf("%s: %w; a wrong client-id or password has the same effect", srv.Host, errNoAnswer)
+	}
+	return nil, fmt.Errorf("%s: %w", srv.Host, errNoAnswer)
 }
 
-// readAnswer reads datagrams until a matching answer arrives or the deadline
-// passes. Stray/late datagrams (wrong transaction id) are skipped.
-func (c *Client) readAnswer(ctx context.Context, stop <-chan struct{}, conn *net.UDPConn, n uint32, nums opNums, passwd []byte, until time.Time) ([]answerCount, error) {
+// readAnswer reads datagrams until a genuine answer arrives or the deadline
+// passes. Anything else is skipped; badSig tells that an answer was skipped
+// because it was not signed with our password.
+func readAnswer(conn *net.UDPConn, q request, until time.Time) (counts []answerCount, badSig bool, err error) {
 	bufp := answerBufPool.Get().(*[2048]byte)
 	defer answerBufPool.Put(bufp)
 	buf := bufp[:]
+	_ = conn.SetReadDeadline(until)
 	for {
-		select {
-		case <-stop:
-			return nil, errStopped
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-		if !time.Now().Before(until) {
-			return nil, errTimeout
-		}
-		_ = conn.SetReadDeadline(until)
 		rn, err := conn.Read(buf)
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				return nil, errTimeout
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return nil, badSig, errTimeout
 			}
-			return nil, fmt.Errorf("recv: %w", err)
+			return nil, badSig, fmt.Errorf("recv: %w", err)
 		}
-		counts, err := parseAnswer(buf[:rn], n, nums)
-		if err == errMismatch {
-			continue // not our transaction; keep waiting
+		counts, err := parseAnswer(buf[:rn], q.n, q.nums, q.passwd)
+		switch {
+		case errors.Is(err, errBadSig):
+			badSig = true
+		case !errors.Is(err, errMismatch):
+			return counts, badSig, err
 		}
-		if err != nil {
-			return nil, err
-		}
-		// For an authenticated client the server signs the answer with our
-		// password; an answer that does not verify is spoofed or corrupt — skip
-		// it and keep waiting (a genuine answer may still arrive) rather than
-		// trusting its counts. Anonymous answers carry a zero signature and pass.
-		if !verifyAnswerSig(buf[:rn], passwd) {
-			c.vlogf("answer from server failed signature verification; ignoring")
-			continue
-		}
-		return counts, nil
 	}
 }
 
@@ -441,10 +447,7 @@ func (c *Client) buildResult(cks []Checksum, counts []answerCount) Result {
 	return Result{Counts: out}
 }
 
-var errTimeout = fmt.Errorf("dcc: timeout")
-
-// errStopped: a parallel query was already answered by another server.
-var errStopped = fmt.Errorf("dcc: stopped")
+var errTimeout = errors.New("dcc: timeout")
 
 func opName(op int) string {
 	switch op {

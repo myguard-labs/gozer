@@ -1,9 +1,13 @@
 package gozer
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -13,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // Engine is the backend the server dispatches to. *Backends is the production
@@ -33,7 +38,7 @@ type Server struct {
 	cache   Cache
 	sem     chan struct{}
 	flights flightGroup
-	epochs  [256]atomic.Uint64
+	waiting atomic.Int32 // requests waiting for a slot
 	metrics *Metrics
 	info    *log.Logger // access/info — stdout when GOZER_LOG_STDOUT, else stderr
 	errl    *log.Logger // errors/warnings — always stderr
@@ -48,17 +53,20 @@ func newLoggers(cfg *Config) (info, errl *log.Logger) {
 	return log.New(infoW, "[gozer] ", 0), log.New(os.Stderr, "[gozer] ", 0)
 }
 
-// NewServer builds the server, its backends and its cache from cfg.
-func NewServer(cfg *Config) *Server {
+// NewServer builds the server, its backends and its cache from cfg. It fails on a
+// server list or an account that cannot be used as given.
+func NewServer(cfg *Config) (*Server, error) {
 	cfg.sanitize() // re-clamp after any CLI-flag overlay so make(chan) can't panic
 	info, errl := newLoggers(cfg)
 	s := &Server{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrent), metrics: NewMetrics(), info: info, errl: errl}
 	// Backend/cache diagnostics are mostly errors → route them to stderr.
-	b := NewBackends(cfg, s.errf)
-	b.metrics = s.metrics
+	b, err := NewBackends(cfg, s.errf, s.metrics)
+	if err != nil {
+		return nil, err
+	}
 	s.engine = b
 	s.cache = NewCache(cfg, s.errf, s.metrics)
-	return s
+	return s, nil
 }
 
 // NewServerWithEngine builds a server around a supplied engine and cache (for
@@ -70,13 +78,22 @@ func NewServerWithEngine(cfg *Config, engine Engine, cache Cache) *Server {
 }
 
 // logf writes an info/access line (stdout when GOZER_LOG_STDOUT is set).
-// #nosec G706 -- callers pass internal constant format strings; args are
-// numbers and JSON (encoding/json escapes control chars), never raw message bytes.
-func (s *Server) logf(format string, a ...any) { s.info.Printf(format, a...) }
+func (s *Server) logf(format string, a ...any) { s.info.Print(logLine(format, a...)) }
 
 // errf writes an error/warning line — always to stderr regardless of the
 // stdout toggle, so a log shipper can separate and alert on the error stream.
-func (s *Server) errf(format string, a ...any) { s.errl.Printf(format, a...) }
+func (s *Server) errf(format string, a ...any) { s.errl.Print(logLine(format, a...)) }
+
+// logLine formats one line. Error texts can hold what a remote server sent, so
+// control characters become spaces: they could forge lines or drive a terminal.
+func logLine(format string, a ...any) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, fmt.Sprintf(format, a...))
+}
 
 func (s *Server) vlogf(format string, a ...any) {
 	if s.cfg.Verbose {
@@ -84,22 +101,38 @@ func (s *Server) vlogf(format string, a ...any) {
 	}
 }
 
-// ListenAndServe binds and serves until the process is signalled.
-func (s *Server) ListenAndServe() error {
+// ListenAndServe binds and serves until ctx is done, then lets the requests in
+// progress finish: a report that was sent must not end in an error for its sender.
+func (s *Server) ListenAndServe(ctx context.Context) error {
 	addr := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           s,
 		ReadHeaderTimeout: 10 * time.Second, // Slowloris guard
-		// Bound a slow client holding the body or the response: a request must
-		// arrive and be answered within the backend budget plus slack, and idle
-		// keep-alive connections are reaped.
+		// Bound a slow client holding the body or the response. The body arrives
+		// while the request waits for a slot or after that; the write deadline
+		// starts at the same time and has to leave room for the backends too.
 		ReadTimeout:  s.cfg.BackendTimeout + 20*time.Second,
-		WriteTimeout: s.cfg.BackendTimeout + 25*time.Second,
+		WriteTimeout: 2*s.cfg.BackendTimeout + 30*time.Second,
 		IdleTimeout:  60 * time.Second,
 	}
-	s.logStartup(addr)
-	return srv.ListenAndServe()
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	s.logStartup(ln.Addr().String())
+	stopped := make(chan error, 1)
+	stop := context.AfterFunc(ctx, func() {
+		// No request can answer after its write deadline.
+		grace, cancel := context.WithTimeout(context.Background(), srv.WriteTimeout)
+		defer cancel()
+		stopped <- srv.Shutdown(grace)
+	})
+	err = srv.Serve(ln)
+	if stop() || !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return <-stopped
 }
 
 func (s *Server) logStartup(addr string) {
@@ -108,11 +141,12 @@ func (s *Server) logStartup(addr string) {
 			"requests (503). Set GOZER_TOKEN or GOZER_TOKEN_FILE.")
 	}
 	cache := "off"
-	if s.cache != nil {
+	switch s.cache.(type) {
+	case nil:
+	case *redisCache:
+		cache = "redis"
+	default:
 		cache = "memory"
-		if s.cfg.RedisURL != "" {
-			cache = "redis"
-		}
 	}
 	s.logf("listening on %s (timeout=%s, max_concurrent=%d, cache=%s ttl=%s, "+
 		"razor_identity=%t, verbose=%t, auth=%t)",
@@ -124,7 +158,7 @@ func (s *Server) logStartup(addr string) {
 		"pyzor_servers=%q razor_discovery=%q cache_size=%d redis=%t max_body=%dB",
 		s.cfg.PyzorHome, s.cfg.RazorHome, s.cfg.MinCf, s.cfg.DCCServers,
 		s.cfg.PyzorServers, s.cfg.RazorDiscovery, s.cfg.CacheSize,
-		s.cfg.RedisURL != "", s.cfg.MaxBody)
+		cache == "redis", s.cfg.MaxBody)
 	s.logf("repo: %s", RepoURL)
 }
 
@@ -148,9 +182,8 @@ func isBackendPath(p string) bool {
 	return p == "/check" || p == "/report" || p == "/revoke"
 }
 
-// maxBodyHardLimit is a constant ceiling on a request body, well above any
-// MaxBody, so the int(length) conversion in handlePost is provably bounded.
-const maxBodyHardLimit = 1 << 30 // 1 GiB
+// maxWaiting bounds the requests that wait for a slot. They hold no body yet.
+const maxWaiting = 1024
 
 func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	// Auth: fail closed if no token is configured (503), reject a wrong/absent
@@ -161,6 +194,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
+		s.metrics.inc(&s.metrics.unauthorizedTotal)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
@@ -168,21 +202,16 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	s.metrics.incPath(path)
 
-	// Validate the declared length cheaply (no read yet) — reject anything
-	// missing, non-positive, or over the body cap. The constant ceiling also
-	// lets the static analyzer prove the int(length) conversion below cannot
-	// overflow on a 32-bit build (MaxBody is far smaller, but it is a variable).
-	length, err := strconv.ParseInt(r.Header.Get("Content-Length"), 10, 64)
-	if err != nil || length <= 0 || length > s.cfg.MaxBody || length > maxBodyHardLimit {
-		s.metrics.inc(&s.metrics.errorTotal)
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad length"})
+	// Reject a declared length cheaply (no read yet) when it is over the body cap.
+	if r.ContentLength > s.cfg.MaxBody {
+		s.badBody(w, http.StatusRequestEntityTooLarge, "message too large")
 		return
 	}
 
 	// Acquire a concurrency slot BEFORE buffering the (up to MaxBody) body, so a
 	// burst of large uploads cannot hold unbounded goroutines/memory while never
 	// consuming a slot. Each request opens razor/pyzor/DCC sockets downstream.
-	if !s.acquire() {
+	if !s.acquire(r.Context()) {
 		s.metrics.inc(&s.metrics.busyTotal)
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "busy"})
 		s.errf("%s 503 busy (max_concurrent=%d reached)", path, s.cfg.MaxConcurrent)
@@ -190,10 +219,17 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { <-s.sem }()
 
-	msg := make([]byte, int(length))
-	if _, err := io.ReadFull(r.Body, msg); err != nil {
-		s.metrics.inc(&s.metrics.errorTotal)
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "read error"})
+	msg, err := readBody(http.MaxBytesReader(w, r.Body, s.cfg.MaxBody), r.ContentLength)
+	var tooLarge *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooLarge):
+		s.badBody(w, http.StatusRequestEntityTooLarge, "message too large")
+		return
+	case err != nil:
+		s.badBody(w, http.StatusBadRequest, "read error")
+		return
+	case len(msg) == 0:
+		s.badBody(w, http.StatusBadRequest, "empty message")
 		return
 	}
 	t0 := time.Now()
@@ -201,54 +237,18 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 
 	// /check is a cacheable idempotent query; /report and /revoke never cache and
 	// invalidate any cached /check verdict for the same message.
-	var cacheKey string
-	if s.cache != nil {
-		cacheKey = sha256key(msg)
-	}
 	var body []byte
 	cacheStatus := ""
-	if path == "/check" && cacheKey != "" {
-		if hit, found := s.cache.Get(cacheKey); found {
-			s.metrics.inc(&s.metrics.cacheHit)
-			body = hit
-			cacheStatus = "hit"
-		} else {
-			result, shared := s.flights.Do(cacheKey, func() flightResult {
-				// A leader may have populated the cache between the first lookup
-				// and registering this flight.
-				if hit, found := s.cache.Get(cacheKey); found {
-					return flightResult{body: hit, fromCache: true}
-				}
-				s.metrics.inc(&s.metrics.cacheMiss)
-				epoch := s.epochs[cacheKey[0]].Load()
-				computed, cacheable := s.dispatch(path, msg)
-				if cacheable && s.epochs[cacheKey[0]].Load() == epoch {
-					s.cache.Put(cacheKey, computed)
-				}
-				return flightResult{body: computed}
-			})
-			body = result.body
-			if shared {
-				s.metrics.inc(&s.metrics.cacheCoalesced)
-				cacheStatus = "coalesced"
-			} else if result.fromCache {
-				s.metrics.inc(&s.metrics.cacheHit)
-				cacheStatus = "hit"
-			} else {
-				cacheStatus = "miss"
-			}
-		}
-	} else {
-		if cacheKey != "" {
-			s.epochs[cacheKey[0]].Add(1)
-		}
+	switch {
+	case s.cache == nil:
 		body, _ = s.dispatch(path, msg)
-	}
-	if (path == "/report" || path == "/revoke") && cacheKey != "" {
-		// the message's spam status just changed — drop the stale /check verdict
-		// and prevent an older in-flight check from repopulating it afterward.
-		s.epochs[cacheKey[0]].Add(1)
-		s.cache.Delete(cacheKey)
+	case path == "/check":
+		body, cacheStatus = s.cachedCheck(msg)
+	default:
+		body, _ = s.dispatch(path, msg)
+		// The message's spam status just changed. This also keeps a check that is
+		// still running from storing the old verdict afterwards.
+		s.cache.Delete(sha256key(msg))
 	}
 	if cacheStatus == "hit" || cacheStatus == "coalesced" {
 		w.Header().Set("X-DRP-Cache", cacheStatus)
@@ -263,11 +263,64 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) acquire() bool {
+// badBody refuses a request because of its body.
+func (s *Server) badBody(w http.ResponseWriter, code int, reason string) {
+	s.metrics.inc(&s.metrics.errorTotal)
+	writeJSON(w, code, map[string]string{"error": reason})
+}
+
+// readBody reads a body of the given length, or of any length if that is -1.
+func readBody(r io.Reader, length int64) ([]byte, error) {
+	if length < 0 {
+		return io.ReadAll(r)
+	}
+	msg := make([]byte, length)
+	_, err := io.ReadFull(r, msg)
+	return msg, err
+}
+
+// cachedCheck answers a check from the cache or from the backends. Simultaneous
+// checks of one message share one lookup, but never one from before a report.
+func (s *Server) cachedCheck(msg []byte) (body []byte, status string) {
+	key := sha256key(msg)
+	hit, gen, found := s.cache.Local(key)
+	if found {
+		s.metrics.inc(&s.metrics.cacheHit)
+		return hit, "hit"
+	}
+	flight := string(binary.BigEndian.AppendUint64([]byte(key), gen))
+	result, shared := s.flights.Do(flight, func() flightResult {
+		hit, t, found := s.cache.Get(key)
+		if found {
+			return flightResult{body: hit, fromCache: true}
+		}
+		s.metrics.inc(&s.metrics.cacheMiss)
+		computed, cacheable := s.dispatch("/check", msg)
+		if cacheable {
+			s.cache.Put(key, computed, t)
+		}
+		return flightResult{body: computed}
+	})
+	switch {
+	case shared:
+		s.metrics.inc(&s.metrics.cacheCoalesced)
+		return result.body, "coalesced"
+	case result.fromCache:
+		s.metrics.inc(&s.metrics.cacheHit)
+		return result.body, "hit"
+	}
+	return result.body, "miss"
+}
+
+func (s *Server) acquire(ctx context.Context) bool {
 	select {
 	case s.sem <- struct{}{}:
 		return true
 	default:
+	}
+	defer s.waiting.Add(-1)
+	if s.waiting.Add(1) > maxWaiting {
+		return false
 	}
 	timer := time.NewTimer(s.cfg.BackendTimeout)
 	defer timer.Stop()
@@ -275,8 +328,9 @@ func (s *Server) acquire() bool {
 	case s.sem <- struct{}{}:
 		return true
 	case <-timer.C:
-		return false
+	case <-ctx.Done():
 	}
+	return false
 }
 
 // dispatch runs the backend for path and marshals the verdict. It never lets a
@@ -323,8 +377,8 @@ func (s *Server) authed(r *http.Request) (ok, configured bool) {
 		return false, false
 	}
 	presented := ""
-	if a := r.Header.Get("Authorization"); strings.HasPrefix(a, "Bearer ") {
-		presented = strings.TrimSpace(a[len("Bearer "):])
+	if scheme, t, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok && strings.EqualFold(scheme, "Bearer") {
+		presented = strings.TrimSpace(t)
 	} else {
 		presented = strings.TrimSpace(r.Header.Get("X-DRP-Token"))
 	}

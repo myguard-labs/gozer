@@ -86,7 +86,7 @@ trap 'exit 1' HUP INT TERM
 get "$releases/latest/download/checksums.txt" "$tmp/checksums.txt"
 entry=$(awk -v p="${program}_" -v s="_${os}_${arch}.tar.gz" '
 	NF == 2 && index($2, p) == 1 && length($2) > length(p s) &&
-	substr($2, length($2) - length(s) + 1) == s { print; exit }
+	substr($2, length($2) - length(s) + 1) == s { print $1 " " $2; exit }
 ' "$tmp/checksums.txt")
 [ -n "$entry" ] || die "the latest $program release has no $os/$arch binary"
 want=${entry%% *}

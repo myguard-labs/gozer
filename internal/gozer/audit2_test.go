@@ -64,12 +64,12 @@ func TestSanitizeNegativeConcurrencyDoesNotPanic(t *testing.T) {
 
 func TestMemCacheDelete(t *testing.T) {
 	c := newMemCache(8, time.Minute)
-	c.Put("k", []byte("v"))
-	if _, ok := c.Get("k"); !ok {
+	put(c, "k", []byte("v"))
+	if _, ok := get(c, "k"); !ok {
 		t.Fatal("expected hit")
 	}
 	c.Delete("k")
-	if _, ok := c.Get("k"); ok {
+	if _, ok := get(c, "k"); ok {
 		t.Error("expected miss after delete")
 	}
 }

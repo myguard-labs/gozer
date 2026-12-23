@@ -1,6 +1,7 @@
 package razor
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -134,16 +135,50 @@ func joinDiff(q map[string]string, diff []string) string {
 	return strings.Join(vals, ",")
 }
 
+// maxReplyKeys caps the keys in the template line of a batched reply. Every row
+// copies the whole template, so an uncapped template times an uncapped row count
+// turns a few KB on the wire into gigabytes. Real replies use one or two keys.
+const maxReplyKeys = 64
+
+// maxInfoRows caps the rows of a reply that does not answer counted queries:
+// server lists and the server state (about 30 rows on the live service).
+const maxInfoRows = 1024
+
+// batchRows returns how many reply rows a batch built by toBatchedQuery asks
+// for: one per query line. A message upload and a single query get one row.
+func batchRows(batch string) int {
+	if !strings.HasPrefix(batch, "-") || strings.Contains(batch, "&message=*\r\n") {
+		return 1
+	}
+	return strings.Count(batch, "\r\n") - 1 // minus the ".\r\n" terminator
+}
+
 // fromBatchedQuery ports Razor2::String::from_batched_query: expand a batched
 // response back into individual query maps. Handles the leading-"-" template
 // form ("?"-valued variable keys), the "*" message form, and plain sis lines.
-func fromBatchedQuery(s string) []map[string]string {
+// A reply with more than maxRows rows or an oversized template is an error, and
+// both limits apply before any row is expanded.
+func fromBatchedQuery(s string, maxRows int) ([]map[string]string, error) {
+	s = strings.TrimSuffix(s, ".\r\n")
 	fq, rq := s, ""
 	if strings.HasPrefix(s, "-") {
 		if i := strings.Index(s, "\r\n"); i >= 0 {
 			fq = s[1:i]
 			rq = s[i+2:]
 		}
+	}
+	if n := strings.Count(fq, "&") + 1; n > maxReplyKeys {
+		return nil, fmt.Errorf("server reply has %d fields in one line, limit %d", n, maxReplyKeys)
+	}
+	n := strings.Count(rq, "\r\n")
+	if rq != "" && !strings.HasSuffix(rq, "\r\n") {
+		n++ // the last row has no line end
+	}
+	if !strings.ContainsAny(fq, "?*") {
+		n++ // the first line is a row too
+	}
+	if n > maxRows {
+		return nil, fmt.Errorf("server reply has %d rows, want at most %d", n, maxRows)
 	}
 
 	var out []map[string]string
@@ -184,10 +219,13 @@ func fromBatchedQuery(s string) []map[string]string {
 	default:
 		out = append(out, parsesis(fq))
 		for _, ln := range splitCRLF(rq) {
+			if n := strings.Count(ln, "&") + 1; n > maxReplyKeys {
+				return nil, fmt.Errorf("server reply has %d fields in one line, limit %d", n, maxReplyKeys)
+			}
 			out = append(out, parsesis(ln))
 		}
 	}
-	return out
+	return out, nil
 }
 
 // splitCRLF mimics perl `split /\r\n/`: trailing empty fields removed.

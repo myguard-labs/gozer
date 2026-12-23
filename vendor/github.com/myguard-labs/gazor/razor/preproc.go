@@ -1,8 +1,10 @@
 package razor
 
 import (
+	"bytes"
 	"encoding/base64"
 	"regexp"
+	"strings"
 )
 
 // reBlank matches the header/body separator: \n, optional \r's, \n
@@ -64,7 +66,7 @@ var (
 	reB64Isit    = regexp.MustCompile(`(?im)^Content-Transfer-Encoding: base64`)
 	reB64Extract = regexp.MustCompile(`(?is)Content-Transfer-Encoding: base64(.*)$`)
 	reB64Data    = regexp.MustCompile(`(?s)\r?\n\r?\n([^=]*)`)
-	reB64Keep    = regexp.MustCompile(`[^A-Za-z0-9+/]`)
+	reB64Keep    = regexp.MustCompile(`[^A-Za-z0-9+/=]`)
 )
 
 func deBase64Isit(text []byte) bool { return reB64Isit.Match(text) }
@@ -73,29 +75,40 @@ func deBase64Doit(text []byte) []byte {
 	hdr, _, _ := splitHdrBody(text)
 	var payload []byte
 	if m := reB64Extract.FindSubmatch(text); m != nil {
+		// Without a blank line after the header perl's inner match fails and $1
+		// keeps its old value: everything behind "base64" is decoded.
+		payload = m[1]
 		if d := reB64Data.FindSubmatch(m[1]); d != nil {
 			payload = d[1]
 		}
 	}
 	payload = reB64Keep.ReplaceAll(payload, nil)
+	payload = bytes.TrimRight(payload, "=")
+	// Inside the data perl decodes "=" as its uuencode value 29, which is "d" here.
+	payload = bytes.ReplaceAll(payload, []byte("="), []byte("d"))
 	return joinHdrBody(hdr, lenientB64Decode(payload))
 }
 
-// lenientB64Decode decodes standard base64 (no padding) the way razor's
-// uudecode loop does: leftover-tail tolerant. Trims to a decodable length
-// rather than failing on malformed mail.
+const b64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+// lenientB64Decode decodes base64 characters without padding the way razor does:
+// through perl's unpack("u"), in chunks of 60. A single character left over after
+// the last full group is read there as the length of one more line, which has no
+// data, so it decodes to that many zero bytes.
 func lenientB64Decode(b []byte) []byte {
-	for len(b) > 0 {
-		if len(b)%4 == 1 {
-			b = b[:len(b)-1] // an isolated trailing char encodes nothing
-			continue
-		}
-		if dec, err := base64.RawStdEncoding.DecodeString(string(b)); err == nil {
-			return dec
+	var zeros int
+	if len(b)%4 == 1 {
+		if len(b)%60 != 1 { // a chunk of one character has length zero and is dropped
+			zeros = strings.IndexByte(b64Alphabet, b[len(b)-1])
 		}
 		b = b[:len(b)-1]
 	}
-	return nil
+	out := make([]byte, base64.RawStdEncoding.DecodedLen(len(b)), base64.RawStdEncoding.DecodedLen(len(b))+max(zeros, 0))
+	n, err := base64.RawStdEncoding.Decode(out, b)
+	if err != nil {
+		return nil // not reached: the caller keeps only base64 characters
+	}
+	return append(out[:n], make([]byte, max(zeros, 0))...)
 }
 
 // --- deQP ---

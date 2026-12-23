@@ -34,33 +34,46 @@ var (
 // is of corrected_len ALONE, not host+len — razor's Digest::SHA1 hexdigest is
 // destructive (resets), so the comment in the perl ("host and corrected length") is
 // wrong about the bytes. corrected_len = len(text) - len(text)%100.
-func Whiplash(text string) []string {
+func Whiplash(text string) []string { return whiplash(text, len(text)) }
+
+// whiplash is Whiplash limited to the first max distinct hosts.
+func whiplash(text string, max int) []string {
 	if text == "" {
 		return nil
 	}
-	hosts := extractHosts(text)
+	hosts := extractHosts(text, max)
 	if len(hosts) == 0 {
 		return nil
 	}
-	corrected := len(text) - (len(text) % 100)
-	var sigs []string
+	corrected := sha1hex(strconv.Itoa(len(text) - (len(text) % 100)))[:4]
+	sigs := make([]string, 0, len(hosts))
 	for _, host := range hosts {
-		sigs = append(sigs, sha1hex(host)[:12]+sha1hex(strconv.Itoa(corrected))[:4])
+		sigs = append(sigs, sha1hex(host)[:12]+corrected)
 	}
 	return sigs
 }
 
-func extractHosts(text string) []string {
+// perlChr is perl chr() on a byte string: one byte up to 255, UTF-8 above.
+func perlChr(n int64) string {
+	if n >= 0 && n <= 0xff {
+		return string([]byte{byte(n)})
+	}
+	return string(rune(n)) // #nosec G115 -- parsed as 32 bits
+}
+
+// extractHosts returns the distinct hosts named by the URLs in text, in order of
+// appearance, stopping at max. A message can hold tens of thousands of them and
+// each one costs a server query.
+func extractHosts(text string, max int) []string {
 	if strings.IndexByte(text, '%') >= 0 {
 		text = reHexEsc.ReplaceAllStringFunc(text, func(m string) string {
-			n, _ := strconv.ParseInt(m[1:], 16, 32)
-			return string(rune(n)) // #nosec G115 -- URI-escape value, 0..255
+			return perlChr(int64(hexval(m[1])<<4 | hexval(m[2])))
 		})
 	}
 	if strings.Contains(text, "&#") {
 		text = reDecEsc.ReplaceAllStringFunc(text, func(m string) string {
-			n, _ := strconv.Atoi(reDecEsc.FindStringSubmatch(m)[1])
-			return string(rune(n)) // #nosec G115 -- URI-escape value, 0..255
+			n, _ := strconv.ParseInt(reDecEsc.FindStringSubmatch(m)[1], 10, 32)
+			return perlChr(n)
 		})
 	}
 
@@ -68,10 +81,23 @@ func extractHosts(text string) []string {
 	// the http-extracted hosts — but only if an http/href URL is also present.
 	// With no such URL, razor's extract_hosts returns () and the autolinks are
 	// discarded along with everything else.
+	// Perl keeps repeated autolinks; the repeats only ask the same question again.
 	var hosts []string
+	seen := map[string]bool{}
+	add := func(h string) {
+		if !seen[h] {
+			seen[h] = true
+			hosts = append(hosts, h)
+		}
+	}
 	if containsASCIIFold(text, "www.") {
-		for _, m := range reAutolink.FindAllStringSubmatch(text, -1) {
-			hosts = append(hosts, m[1])
+		for rest := text; len(hosts) < max; {
+			m := reAutolink.FindStringSubmatchIndex(rest)
+			if m == nil {
+				break
+			}
+			add(rest[m[2]:m[3]])
+			rest = rest[m[1]:]
 		}
 	}
 
@@ -89,7 +115,7 @@ func extractHosts(text string) []string {
 		return nil
 	}
 
-	for {
+	for len(hosts) < max {
 		host := nextHost(text)
 		if host == "" {
 			break
@@ -98,16 +124,27 @@ func extractHosts(text string) []string {
 		if !reIP.MatchString(host) {
 			canonical = canonify(host)
 		}
-		if !contains(hosts, canonical) && len(canonical) > 1 && strings.Contains(canonical, ".") {
-			hosts = append(hosts, canonical)
+		if len(canonical) > 1 && strings.Contains(canonical, ".") {
+			add(canonical)
 		}
-		i := strings.Index(text, "http://")
-		if i < 0 {
+		var ok bool
+		if text, ok = afterNextHTTP(text); !ok {
 			break
 		}
-		text = text[i+len("http://"):]
 	}
 	return hosts
+}
+
+// afterNextHTTP ports the step to the next URL, perl m"http://(.*)$". Without /s
+// the dot stops at a newline, so only a URL on the last line of text matches.
+// Razor therefore looks at the first URL of a message and at those on its last
+// line, and never at the ones between; asking for more would send signatures no
+// other Razor client computes.
+func afterNextHTTP(text string) (string, bool) {
+	text = strings.TrimSuffix(text, "\n") // $ also matches before a final newline
+	text = text[strings.LastIndexByte(text, '\n')+1:]
+	_, rest, ok := strings.Cut(text, "http://")
+	return rest, ok
 }
 
 func containsASCIIFold(s, substr string) bool {
@@ -155,7 +192,7 @@ func nextHost(w string) string {
 	}
 	w = replaceFirst(reAuth, w, "")
 	w = replaceFirst(reEqPrefix, w, "")
-	host := strings.ToLower(replaceFirst(reCutWS, w, ""))
+	host := lowerASCII(replaceFirst(reCutWS, w, ""))
 	host = strings.ReplaceAll(host, "=", "")
 	host = strings.TrimRight(host, " \t\r\n")
 	host = replaceFirst(rePort, host, "")
@@ -195,13 +232,17 @@ func replaceFirst(re *regexp.Regexp, s, repl string) string {
 	return s[:loc[0]] + repl + s[loc[1]:]
 }
 
-func contains(ss []string, s string) bool {
-	for _, x := range ss {
-		if x == s {
-			return true
+// lowerASCII is perl lc() on a byte string: only A-Z change. strings.ToLower
+// would replace every invalid UTF-8 byte with U+FFFD, giving different hosts the
+// same signature.
+func lowerASCII(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
 		}
 	}
-	return false
+	return string(b)
 }
 
 func sha1hex(s string) string {

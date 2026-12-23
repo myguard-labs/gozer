@@ -6,12 +6,18 @@
 package gozer
 
 import (
+	"errors"
+	"io/fs"
 	"log"
+	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/myguard-labs/gazor/razor"
 )
 
 // Config is gozer's runtime configuration, populated from the environment by
@@ -54,7 +60,13 @@ type Config struct {
 	DCCClientID   uint32 // DCC_CLIENT_ID        (1 = anonymous)
 	DCCClientPass string // DCC_CLIENT_PASSWD[_FILE]
 
-	// Razor identity for /report and /revoke. Precedence: RAZOR_USER/RAZOR_PASS
+	// Pyzor account for every server. Empty means the accounts file in PyzorHome,
+	// else anonymous.
+	PyzorUser string // GYZOR_USER
+	PyzorKey  string // GYZOR_KEY[_FILE] (key, or "salt,key")
+	PyzorSalt string // GYZOR_SALT       (cosmetic, not used to sign)
+
+	// Razor identity for /report and /revoke, filled in by LoadRazorIdentity. Precedence: RAZOR_USER/RAZOR_PASS
 	// env (or _FILE) > the gazor-identity file persisted in RazorHome by
 	// `gozer razor-register`. Empty means report/revoke are unavailable
 	// (anonymous /check still works).
@@ -63,8 +75,8 @@ type Config struct {
 }
 
 // LoadConfig reads the environment into a Config, applying the documented
-// defaults. The razor identity is resolved last (env first, then the persisted
-// file under RazorHome).
+// defaults. The razor identity is not part of it: that depends on RazorHome, which a
+// flag can still change.
 func LoadConfig() *Config {
 	c := &Config{
 		Host:           envStr("GOZER_HOST", "0.0.0.0"),
@@ -82,16 +94,20 @@ func LoadConfig() *Config {
 		PyzorHome:      envStr("PYZOR_HOME", "/var/lib/pyzor"),
 		RazorHome:      envStr("RAZORHOME", "/var/lib/razor"),
 		MinCf:          envStr("RAZOR_MIN_CF", "ac"),
+		PyzorUser:      strings.TrimSpace(os.Getenv("GYZOR_USER")),
+		PyzorKey:       envOrFile("GYZOR_KEY"),
+		PyzorSalt:      strings.TrimSpace(os.Getenv("GYZOR_SALT")),
 		PyzorServers:   strings.TrimSpace(os.Getenv("GYZOR_SERVERS")),
 		RazorDiscovery: strings.TrimSpace(os.Getenv("GAZOR_DISCOVERY")),
 		DCCServers:     strings.TrimSpace(os.Getenv("DCC_SERVERS")),
 		DCCClientID:    envUint32("DCC_CLIENT_ID", 0), // parsed directly as uint32, no truncation
 		DCCClientPass:  envOrFile("DCC_CLIENT_PASSWD"),
 	}
-	c.RazorUser, c.RazorPass = loadIdentity(c.RazorHome)
 	c.sanitize()
 	return c
 }
+
+const maxBackendTimeout = 10 * time.Minute
 
 // sanitize clamps invalid numeric configuration to safe defaults so a bad env
 // value cannot disable the service (GOZER_MAX_CONCURRENT=0 → every request 503)
@@ -112,6 +128,10 @@ func (c *Config) sanitize() {
 		log.Printf("[gozer] WARNING: invalid GOZER_BACKEND_TIMEOUT=%s; using 6s", c.BackendTimeout)
 		c.BackendTimeout = 6 * time.Second
 	}
+	if c.BackendTimeout > maxBackendTimeout {
+		log.Printf("[gozer] WARNING: GOZER_BACKEND_TIMEOUT=%s is too long; using %s", c.BackendTimeout, maxBackendTimeout)
+		c.BackendTimeout = maxBackendTimeout
+	}
 	if c.MaxBody <= 0 {
 		c.MaxBody = 8 * 1024 * 1024
 	}
@@ -130,37 +150,30 @@ func (c *Config) sanitize() {
 // the two formats.
 const IdentityFile = "gazor-identity"
 
-// loadIdentity resolves the razor user/pass: env (RAZOR_USER/RAZOR_PASS, each
-// honouring a _FILE form) wins; otherwise the persisted gazor-identity file.
-func loadIdentity(home string) (user, pass string) {
-	user = envOrFile("RAZOR_USER")
-	pass = envOrFile("RAZOR_PASS")
+// LoadRazorIdentity resolves the razor user/pass: env (RAZOR_USER/RAZOR_PASS, each
+// honouring a _FILE form) wins; otherwise the gazor-identity file in RazorHome.
+// Without either, report/revoke are unavailable for razor.
+func (c *Config) LoadRazorIdentity() {
+	user, pass := envOrFile("RAZOR_USER"), envOrFile("RAZOR_PASS")
 	if user != "" && pass != "" {
-		return user, pass
+		c.RazorUser, c.RazorPass = user, pass
+		return
 	}
-	return parseIdentityFile(home + "/" + IdentityFile)
-}
-
-// parseIdentityFile reads a "user=...\npass=..." file. A missing or
-// unrecognised file yields empty strings (report/revoke then unavailable).
-func parseIdentityFile(path string) (user, pass string) {
-	b, err := os.ReadFile(path) // #nosec G304 G703 -- operator state dir (RazorHome), not attacker input
+	path := filepath.Join(c.RazorHome, IdentityFile)
+	f, err := os.Open(path) // #nosec G304 G703 -- operator state dir (RazorHome), not attacker input
 	if err != nil {
-		return "", ""
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if !ok {
-			continue
+		if !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("[gozer] WARNING: no razor identity: %v", err)
 		}
-		switch k {
-		case "user":
-			user = v
-		case "pass":
-			pass = v
-		}
+		return
 	}
-	return user, pass
+	defer f.Close()
+	id, ok := razor.ParseIdentityFile(f)
+	if !ok {
+		log.Printf("[gozer] WARNING: no razor identity: %s has no user and pass", path)
+		return
+	}
+	c.RazorUser, c.RazorPass = id.User, id.Pass
 }
 
 // --- env helpers ---
@@ -170,9 +183,11 @@ func parseIdentityFile(path string) (user, pass string) {
 // init-bootstrap so secrets work the same way (Docker secrets via _FILE).
 func envOrFile(name string) string {
 	if f := os.Getenv(name + "_FILE"); f != "" {
-		if b, err := os.ReadFile(f); err == nil { // #nosec G304 G703 -- operator-provided secret path (*_FILE env), not attacker input
+		b, err := os.ReadFile(f) // #nosec G304 G703 -- operator-provided secret path (*_FILE env), not attacker input
+		if err == nil {
 			return strings.TrimSpace(string(b))
 		}
+		log.Printf("[gozer] WARNING: %s_FILE: %v; using %s", name, err, name)
 	}
 	return strings.TrimSpace(os.Getenv(name))
 }
@@ -184,31 +199,49 @@ func envStr(name, def string) string {
 	return def
 }
 
-func envInt(name string, def int) int {
-	if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name))); err == nil {
-		return n
+// envParse returns the parsed value of an env var, or def when it is empty or, with
+// a warning, when it cannot be parsed.
+func envParse[T any](name string, def T, parse func(string) (T, error)) T {
+	s := strings.TrimSpace(os.Getenv(name))
+	if s == "" {
+		return def
 	}
-	return def
+	v, err := parse(s)
+	if err != nil {
+		log.Printf("[gozer] WARNING: invalid %s=%q; using %v", name, s, def) // #nosec G706 -- quoted
+		return def
+	}
+	return v
 }
+
+func envInt(name string, def int) int { return envParse(name, def, strconv.Atoi) }
 
 // envUint32 parses an env var directly as a 32-bit unsigned int (ParseUint with
 // bitSize 32), so the result never truncates a wider value into uint32.
 func envUint32(name string, def uint32) uint32 {
-	if n, err := strconv.ParseUint(strings.TrimSpace(os.Getenv(name)), 10, 32); err == nil {
-		return uint32(n)
-	}
-	return def
+	return envParse(name, def, func(s string) (uint32, error) {
+		n, err := strconv.ParseUint(s, 10, 32)
+		return uint32(n), err
+	})
 }
 
-// envDur reads a value expressed in seconds (float, matching the original Python implementation)
-// into a Duration.
+// envDur reads a number of seconds (float, matching the original Python
+// implementation) or a Go duration like "1m30s".
 func envDur(name string, defSecs float64) time.Duration {
-	secs := defSecs
-	if f, err := strconv.ParseFloat(strings.TrimSpace(os.Getenv(name)), 64); err == nil {
-		secs = f
-	}
-	return time.Duration(secs * float64(time.Second))
+	def := time.Duration(defSecs * float64(time.Second))
+	return envParse(name, def, func(s string) (time.Duration, error) {
+		secs, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return time.ParseDuration(s)
+		}
+		if !(math.Abs(secs) <= maxEnvSecs) { // NaN too
+			return 0, strconv.ErrRange
+		}
+		return time.Duration(secs * float64(time.Second)), nil
+	})
 }
+
+const maxEnvSecs = 1e9 // a time.Duration holds nine times that
 
 func envBool(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
