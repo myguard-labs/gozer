@@ -69,6 +69,14 @@ expect 2 usage: freebsd amd64 "$bin" other
 expect 1 "not a directory" freebsd amd64 "$work/missing"
 expect 1 "no linux/arm64 binary" linux arm64 "$bin"
 
+# A symlink planted at a guessable staging name must not redirect the write. exec
+# keeps the PID, so the link matches a PID-based name.
+echo untouched >"$work/victim"
+"$sh" -c 'ln -s "$1" "$3/.gozer.$$" && exec "$0" "$2" freebsd amd64 "$3"' \
+	"$sh" "$work/victim" "$script" "$bin" >"$work/out" 2>&1 || fail "symlink case exited non-zero"
+[ "$(cat "$work/victim")" = untouched ] || fail "wrote through a planted symlink"
+find "$bin" -type l -exec rm {} +
+
 # A valid archive with other content must fail and leave the installed binary alone.
 echo tampered >"$work/pkg/gozer"
 tar -czf "$WWW/gozer_9.8.7_linux_amd64.tar.gz" -C "$work/pkg" gozer

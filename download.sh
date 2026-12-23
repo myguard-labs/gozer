@@ -103,8 +103,9 @@ got=$(sha256_of "$tmp/archive.tar.gz")
   got      $got"
 
 tar -xzf "$tmp/archive.tar.gz" -C "$tmp" "$program"
-# Rename into place, so a running or existing binary is never half-written.
-staged=$dest/.$program.$$
+# Rename into place, so a running or existing binary is never half-written. mktemp
+# creates the file itself, so nobody can plant a symlink at its name first.
+staged=$(mktemp "$dest/.$program.XXXXXX")
 cp "$tmp/$program" "$staged"
 chmod 755 "$staged"
 mv -f "$staged" "$dest/$program"
