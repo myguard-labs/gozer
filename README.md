@@ -159,10 +159,15 @@ gozer has no token).
 - **`POST /check`** — query only, never reports. Used by the rspamd plugin.
 
   ```json
-  { "dcc":   { "action": "reject", "bulk": 2147483647 },
+  { "dcc":   { "action": "reject", "bulk": 16777200 },
     "razor": { "hit": true },
     "pyzor": { "count": 42, "wl": 0 } }
   ```
+
+  `dcc.bulk` is DCC's count for the message body. From 16777200 ("many") the action
+  is `reject`; below that it is `unknown` and the client can apply its own
+  threshold. It is `null` if DCC whitelists the message, has no body count or did
+  not answer.
 
 - **`POST /report`** — report the message as **spam** to all three networks → `{ "dcc": true, "razor": true, "pyzor": true }`.
 - **`POST /revoke`** — report as **ham**. Razor and Pyzor support it; DCC has no network un-report, so its value is `null`.

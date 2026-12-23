@@ -30,8 +30,10 @@ type Verdict struct {
 	Pyzor PyzorResult `json:"pyzor"`
 }
 
-// DCCResult mirrors the original Python implementation: an action plus the bulk body count (null
-// when DCC did not report one).
+// DCCResult is the DCC verdict: an action plus the largest body-checksum count.
+// The count is also set for "unknown", so clients can apply their own bulk
+// threshold. It is null when DCC reported no body count, on "accept" (the count
+// is then a whitelist marker) and when the lookup failed.
 type DCCResult struct {
 	Action string `json:"action"` // "reject" | "accept" | "unknown"
 	Bulk   *int   `json:"bulk"`
@@ -176,7 +178,16 @@ func (b *Backends) checkDCC(msg []byte) (DCCResult, bool) {
 	// A body checksum at DCC "many" rejects (matches dccproc's default
 	// threshold); a server whitelist accepts; otherwise no opinion.
 	v := res.Verdict()
-	return DCCResult{Action: v.Action.String(), Bulk: v.Bulk}, true
+	r := DCCResult{Action: v.Action.String(), Bulk: v.Bulk}
+	if v.Action == dcc.ActionUnknown {
+		// gdcc's verdict drops counts below "many"; the rspamd plugin scales its
+		// score by them.
+		if count, ok := res.BodyCount(); ok {
+			n := int(count)
+			r.Bulk = &n
+		}
+	}
+	return r, true
 }
 
 func (b *Backends) reportDCC(msg []byte) *bool {
