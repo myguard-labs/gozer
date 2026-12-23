@@ -183,8 +183,11 @@ writable state; the healthcheck is `gozer health` (the binary probing itself).
 
 ## Prebuilt binaries
 
-[Releases](https://github.com/myguard-labs/gozer/releases) carry static,
-cgo-free binaries for Linux and FreeBSD, each for amd64 and arm64.
+[Releases](https://github.com/myguard-labs/gozer/releases) carry cgo-free
+binaries for Linux, FreeBSD and OpenBSD, each for amd64 and arm64. The Linux and
+FreeBSD ones are static. OpenBSD requires programs to go through its libc, so
+those link to the base system's libc and libpthread and need nothing else.
+
 [`download.sh`](download.sh) fetches the latest one, checks it against the
 release's `checksums.txt`, and installs it only if the checksum matches. Give it
 the OS, the architecture and the destination directory:
@@ -194,7 +197,8 @@ curl -fsSLO https://raw.githubusercontent.com/myguard-labs/gozer/main/download.s
 sh download.sh freebsd amd64 /usr/local/bin
 ```
 
-On FreeBSD without curl, use `fetch` with the same URL. Add `gazor`, `gyzor` or
+Without curl, download the script with `fetch` on FreeBSD or `ftp` on OpenBSD;
+the script itself uses whichever is there. Add `gazor`, `gyzor` or
 `gdcc` as a fourth argument to get one of those instead.
 
 ## Build / test

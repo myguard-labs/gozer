@@ -5,7 +5,7 @@
 #   sh download.sh <os> <arch> <directory> [program]
 #   sh download.sh freebsd amd64 /usr/local/bin
 #
-# Needs only a POSIX shell, tar, one of curl/fetch/wget, and one of
+# Needs only a POSIX shell, tar, one of curl/fetch/wget/OpenBSD ftp, and one of
 # sha256sum/sha256/shasum. Nothing is installed unless the checksum matches.
 set -eu
 
@@ -13,7 +13,7 @@ usage() {
 	cat >&2 <<'EOF'
 usage: sh download.sh <os> <arch> <directory> [program]
 
-  os         linux | freebsd
+  os         linux | freebsd | openbsd
   arch       amd64 | arm64
   directory  existing directory to put the binary in
   program    gozer (default) | gazor | gyzor | gdcc
@@ -40,6 +40,9 @@ get() {
 		fetch -q -o "$2" "$1"
 	elif have wget; then
 		wget -q -O "$2" "$1"
+	elif [ "$(uname -s)" = OpenBSD ]; then
+		# Only OpenBSD's ftp is known to speak HTTPS.
+		ftp -V -o "$2" "$1"
 	else
 		die "need curl, fetch or wget"
 	fi || die "download failed: $1"
@@ -64,7 +67,7 @@ arch=$2
 dest=$3
 program=${4:-gozer}
 
-case $os in linux | freebsd) ;; *) usage ;; esac
+case $os in linux | freebsd | openbsd) ;; *) usage ;; esac
 case $arch in amd64 | arm64) ;; *) usage ;; esac
 case $program in gozer | gazor | gyzor | gdcc) ;; *) usage ;; esac
 [ -d "$dest" ] || die "not a directory: $dest"

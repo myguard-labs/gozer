@@ -33,6 +33,7 @@ release() {
 release gozer linux amd64
 release gozer freebsd amd64
 release gdcc freebsd arm64
+release gyzor openbsd arm64
 
 fail() {
 	echo "FAIL: $*" >&2
@@ -58,6 +59,7 @@ expect 0 "gozer 9.8.7 (freebsd/amd64)" freebsd amd64 "$bin"
 grep -qx 'https://github.com/myguard-labs/gozer/releases/download/v9.8.7/gozer_9.8.7_freebsd_amd64.tar.gz' \
 	"$WWW/log" || fail "archive not fetched by version"
 expect 0 "gdcc 9.8.7 (freebsd/arm64)" freebsd arm64 "$bin" gdcc
+expect 0 "gyzor 9.8.7 (openbsd/arm64)" openbsd arm64 "$bin" gyzor
 
 expect 2 usage:
 expect 2 usage: freebsd amd64
@@ -76,6 +78,6 @@ rm "$WWW/gozer_9.8.7_linux_amd64.tar.gz"
 expect 1 "download failed" linux amd64 "$bin"
 rm "$WWW/checksums.txt"
 expect 1 "download failed" linux amd64 "$bin"
-[ "$(find "$bin" -type f | wc -l)" -eq 2 ] || fail "leftovers in destination"
+[ "$(find "$bin" -type f | wc -l)" -eq 3 ] || fail "leftovers in destination"
 
 echo "download.sh tests passed ($sh)"
