@@ -6,8 +6,8 @@
 // Usage:
 //
 //	gozer [serve] [flags]       run the HTTP backend on GOZER_HOST:GOZER_PORT
-//	gozer stats                 fetch and print the local /metrics exposition
-//	gozer health                probe the local /health endpoint (HEALTHCHECK)
+//	gozer stats [flags]         fetch and print the local /metrics exposition
+//	gozer health [flags]        probe the local /health endpoint (HEALTHCHECK)
 //	gozer razor-register [...]  obtain a razor identity and persist it
 //	gozer pyzor-register [...]  generate/save a pyzor account credential
 //	gozer dcc-register [...]    save a DCC client-id + password
@@ -23,15 +23,21 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"math"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/myguard-labs/gazor/razor"
@@ -62,9 +68,9 @@ func run(args []string) int {
 	case "serve":
 		return cmdServe(args)
 	case "stats":
-		return cmdStats()
+		return cmdProbe("stats", "/metrics", args)
 	case "health":
-		return cmdHealth()
+		return cmdProbe("health", "/health", args)
 	case "razor-register":
 		return cmdRegister(args)
 	case "pyzor-register":
@@ -77,55 +83,76 @@ func run(args []string) int {
 	}
 }
 
-// cmdStats fetches the local /metrics exposition and prints it. Like cmdHealth
-// it reuses GOZER_HOST/GOZER_PORT and needs no shell/curl in the image.
-func cmdStats() int {
-	cfg := gozer.LoadConfig()
-	host := cfg.Host
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
+// parseFlags parses args. When done is true the command ends with code: help was
+// asked for, or the arguments are wrong.
+func parseFlags(fs *flag.FlagSet, args []string) (code int, done bool) {
+	switch err := fs.Parse(args); {
+	case errors.Is(err, flag.ErrHelp):
+		return 0, true
+	case err != nil:
+		return 2, true
+	case fs.NArg() > 0:
+		fmt.Fprintf(os.Stderr, "%s: unexpected argument %q\n", fs.Name(), fs.Arg(0))
+		return 2, true
 	}
-	url := "http://" + host + ":" + strconv.Itoa(cfg.Port) + "/metrics"
+	return 0, false
+}
+
+// secretFlag defines a flag whose default is not in the usage text, which ends up in
+// logs. Call the result after parsing for the value: the flag, else def.
+func secretFlag(fs *flag.FlagSet, name, def, usage string) func() string {
+	v := fs.String(name, "", usage)
+	return func() string {
+		value := def
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == name {
+				value = strings.TrimSpace(*v)
+			}
+		})
+		return value
+	}
+}
+
+// cmdProbe fetches a path of the local server; stats also prints the answer. health
+// is the container HEALTHCHECK in the distroless image, which ships no shell or
+// curl. Both use the GOZER_HOST/GOZER_PORT the server binds.
+func cmdProbe(name, path string, args []string) int {
+	cfg := gozer.LoadConfig()
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.StringVar(&cfg.Host, "host", cfg.Host, "bind host of the server (GOZER_HOST)")
+	fs.IntVar(&cfg.Port, "port", cfg.Port, "port of the server (GOZER_PORT)")
+	if code, done := parseFlags(fs, args); done {
+		return code
+	}
 	c := &http.Client{Timeout: 3 * time.Second}
-	resp, err := c.Get(url)
+	resp, err := c.Get("http://" + probeAddr(cfg.Host, cfg.Port) + path)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "stats:", err)
+		fmt.Fprintln(os.Stderr, name+":", err)
 		return 1
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintln(os.Stderr, "stats: status", resp.StatusCode)
+		fmt.Fprintln(os.Stderr, name+": status", resp.StatusCode)
 		return 1
 	}
-	if _, err := io.Copy(os.Stdout, resp.Body); err != nil {
-		fmt.Fprintln(os.Stderr, "stats:", err)
-		return 1
+	if name == "stats" {
+		if _, err := io.Copy(os.Stdout, resp.Body); err != nil {
+			fmt.Fprintln(os.Stderr, name+":", err)
+			return 1
+		}
 	}
 	return 0
 }
 
-// cmdHealth probes the local /health endpoint and exits 0/1. It is the
-// container HEALTHCHECK in the distroless image, which ships no shell or curl;
-// it reads the same GOZER_HOST/GOZER_PORT the server binds.
-func cmdHealth() int {
-	cfg := gozer.LoadConfig()
-	host := cfg.Host
-	if host == "" || host == "0.0.0.0" || host == "::" {
+// probeAddr is where a server bound to host can be reached from this machine.
+func probeAddr(host string, port int) string {
+	switch host {
+	case "", "0.0.0.0":
 		host = "127.0.0.1"
+	case "::":
+		host = "::1"
 	}
-	url := "http://" + host + ":" + strconv.Itoa(cfg.Port) + "/health"
-	c := &http.Client{Timeout: 3 * time.Second}
-	resp, err := c.Get(url)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "health:", err)
-		return 1
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintln(os.Stderr, "health: status", resp.StatusCode)
-		return 1
-	}
-	return 0
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // cmdServe loads the config from the environment, then overlays any CLI flags
@@ -138,7 +165,7 @@ func cmdServe(args []string) int {
 	fs.IntVar(&cfg.Port, "port", cfg.Port, "HTTP bind port (GOZER_PORT, default 8077)")
 	fs.DurationVar(&cfg.BackendTimeout, "backend-timeout", cfg.BackendTimeout, "per-request backend budget (GOZER_BACKEND_TIMEOUT)")
 	fs.IntVar(&cfg.MaxConcurrent, "max-concurrent", cfg.MaxConcurrent, "max in-flight requests (GOZER_MAX_CONCURRENT)")
-	fs.StringVar(&cfg.Token, "token", cfg.Token, "shared-secret for POST endpoints (GOZER_TOKEN[_FILE])")
+	token := secretFlag(fs, "token", cfg.Token, "shared-secret for POST endpoints (GOZER_TOKEN[_FILE])")
 	fs.DurationVar(&cfg.CacheTTL, "cache-ttl", cfg.CacheTTL, "verdict cache TTL, 0 disables (GOZER_CACHE_TTL)")
 	fs.IntVar(&cfg.CacheSize, "cache-size", cfg.CacheSize, "in-memory cache entries (GOZER_CACHE_SIZE)")
 	fs.BoolVar(&cfg.Verbose, "verbose", cfg.Verbose, "per-request + startup config logging (GOZER_VERBOSE)")
@@ -149,12 +176,20 @@ func cmdServe(args []string) int {
 	fs.StringVar(&cfg.DCCServers, "dcc-servers", cfg.DCCServers, "DCC servers, comma host[:port] (DCC_SERVERS)")
 	fs.StringVar(&cfg.PyzorServers, "pyzor-servers", cfg.PyzorServers, "pyzor servers DNS-bypass, comma host[:port] (GYZOR_SERVERS)")
 	fs.StringVar(&cfg.RazorDiscovery, "razor-discovery", cfg.RazorDiscovery, "razor discovery DNS-bypass, comma host[:port] (GAZOR_DISCOVERY)")
-	if err := fs.Parse(args); err != nil {
+	if code, done := parseFlags(fs, args); done {
+		return code
+	}
+	cfg.Token = token()
+	cfg.LoadRazorIdentity()
+
+	srv, err := gozer.NewServer(cfg)
+	if err != nil {
+		log.Printf("[gozer] %v", err)
 		return 2
 	}
-
-	srv := gozer.NewServer(cfg)
-	if err := srv.ListenAndServe(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := srv.ListenAndServe(ctx); err != nil {
 		log.Printf("[gozer] server error: %v", err)
 		return 1
 	}
@@ -175,8 +210,8 @@ func cmdRegister(args []string) int {
 	out := fs.String("out", "", "identity file to write (default <home>/"+gozer.IdentityFile+")")
 	discovery := fs.String("discovery", razor.DefaultDiscovery, "discovery server")
 	timeout := fs.Duration("timeout", 15*time.Second, "network timeout")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if code, done := parseFlags(fs, args); done {
+		return code
 	}
 
 	c := &razor.Client{Discovery: *discovery, Timeout: *timeout}
@@ -213,9 +248,9 @@ func cmdPyzorRegister(args []string) int {
 	key := fs.String("key", "", "account key hex (or combined salt,key); empty = generate a random key")
 	salt := fs.String("salt", "", "account salt hex (optional; cosmetic, not used to sign)")
 	home := fs.String("home", cfg.PyzorHome, "pyzor home dir (PYZOR_HOME)")
-	servers := fs.String("servers", cfg.PyzorServers, "comma host[:port] to write entries for (default the public server)")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	servers := fs.String("servers", cfg.PyzorServers, "comma host[:port] to write entries for (default: those of <home>/servers, else the public server)")
+	if code, done := parseFlags(fs, args); done {
+		return code
 	}
 	if *user == "" {
 		fmt.Fprintln(os.Stderr, "pyzor-register: --user is required")
@@ -245,17 +280,18 @@ func cmdPyzorRegister(args []string) int {
 func cmdDCCRegister(args []string) int {
 	cfg := gozer.LoadConfig()
 	fs := flag.NewFlagSet("dcc-register", flag.ContinueOnError)
-	clientID := fs.Uint("client-id", uint(cfg.DCCClientID), "DCC client-id (>1; issued by the dccd operator)")
-	passwd := fs.String("passwd", cfg.DCCClientPass, "DCC client password")
+	clientID := fs.Uint64("client-id", uint64(cfg.DCCClientID), "DCC client-id (>1; issued by the dccd operator)")
+	passwdFlag := secretFlag(fs, "passwd", cfg.DCCClientPass, "DCC client password (DCC_CLIENT_PASSWD[_FILE])")
 	out := fs.String("out", "", "ids file to write (default DCC_IDS, else "+dcc.DefaultIDsPath+")")
-	if err := fs.Parse(args); err != nil {
+	if code, done := parseFlags(fs, args); done {
+		return code
+	}
+	if *clientID <= 1 || *clientID > math.MaxUint32 {
+		fmt.Fprintln(os.Stderr, "dcc-register: --client-id must be your DCC id (>1, 32 bits; the anonymous id 1 needs no registration)")
 		return 2
 	}
-	if *clientID <= 1 {
-		fmt.Fprintln(os.Stderr, "dcc-register: --client-id must be your DCC id (>1; the anonymous id 1 needs no registration)")
-		return 2
-	}
-	if *passwd == "" {
+	passwd := passwdFlag()
+	if passwd == "" {
 		fmt.Fprintln(os.Stderr, "dcc-register: --passwd is required (DCC ids are issued by the server operator)")
 		return 2
 	}
@@ -268,13 +304,13 @@ func cmdDCCRegister(args []string) int {
 			path = dcc.DefaultIDsPath
 		}
 	}
-	if err := gozer.DCCRegister(path, uint32(*clientID), *passwd); err != nil { // #nosec G115 -- client-id is a 32-bit DCC field
+	if err := gozer.DCCRegister(path, uint32(*clientID), passwd); err != nil {
 		fmt.Fprintln(os.Stderr, "dcc-register:", err)
 		return 1
 	}
 	fmt.Println("dcc-register: saved client-id", *clientID, "to", path)
 	fmt.Println("dcc-register: environment variables for this identity (use instead of the file):")
 	fmt.Printf("DCC_CLIENT_ID=%d\n", *clientID)
-	fmt.Printf("DCC_CLIENT_PASSWD=%s\n", *passwd)
+	fmt.Printf("DCC_CLIENT_PASSWD=%s\n", passwd)
 	return 0
 }

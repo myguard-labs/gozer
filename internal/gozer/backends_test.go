@@ -3,11 +3,17 @@ package gozer
 import (
 	"encoding/binary"
 	"net"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/myguard-labs/gazor/razor"
 	"github.com/myguard-labs/gdcc/dcc"
+	"github.com/myguard-labs/gyzor/pyzor"
 )
 
 // DCC target sentinels (include/dcc_proto.h).
@@ -160,5 +166,127 @@ func TestReportRazorNoIdentity(t *testing.T) {
 	}
 	if b.reportRazor(nil) || b.revokeRazor(nil) {
 		t.Error("report/revoke without identity must be false (no network call)")
+	}
+}
+
+func TestParseServers(t *testing.T) {
+	const spec = "a.example, b.example:1234 ,[::1]:99,::1,[2001:db8::1],192.0.2.1,"
+	want := []pyzor.Server{
+		{Host: "a.example", Port: 24441}, {Host: "b.example", Port: 1234}, {Host: "::1", Port: 99},
+		{Host: "::1", Port: 24441}, {Host: "2001:db8::1", Port: 24441}, {Host: "192.0.2.1", Port: 24441},
+	}
+	got, err := parsePyzorServers(spec)
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("pyzor: %v, %v", got, err)
+	}
+	dccGot, err := parseDCCServers(spec)
+	if err != nil || len(dccGot) != len(want) {
+		t.Fatalf("DCC: %v, %v", dccGot, err)
+	}
+	for i, s := range dccGot {
+		port := want[i].Port
+		if port == 24441 {
+			port = 6277
+		}
+		if s != (dcc.Server{Host: want[i].Host, Port: port}) {
+			t.Errorf("DCC %d: %+v", i, s)
+		}
+	}
+	for _, spec := range []string{"", " ", ","} {
+		if got, err := parsePyzorServers(spec); got != nil || err != nil {
+			t.Errorf("%q: %v, %v", spec, got, err)
+		}
+	}
+	for _, spec := range []string{"a:typo", "a:0", "a:65536", "a:", ":1", "good:1,bad:x", "[::1", "a b"} {
+		if got, err := parsePyzorServers(spec); err == nil {
+			t.Errorf("pyzor accepts %q: %v", spec, got)
+		}
+		if got, err := parseDCCServers(spec); err == nil {
+			t.Errorf("DCC accepts %q: %v", spec, got)
+		}
+	}
+}
+
+func TestNewBackendsRefusesBadConfig(t *testing.T) {
+	for want, cfg := range map[string]Config{
+		"pyzor servers":   {PyzorServers: "a:x"},
+		"DCC servers":     {DCCServers: "a:x"},
+		"go together":     {PyzorUser: "bob"},
+		"GYZOR_USER and":  {PyzorKey: "aa"},
+		"pyzor account: ": {PyzorUser: "b\u00f6b", PyzorKey: "aa"},
+	} {
+		if _, err := NewBackends(&cfg, nil, nil); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%+v: %v, want %q", cfg, err, want)
+		}
+		if _, err := NewServer(&cfg); err == nil {
+			t.Errorf("NewServer accepts %+v", cfg)
+		}
+	}
+}
+
+// A broken file in PyzorHome stops Pyzor, not the other networks.
+func TestBrokenPyzorHome(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "servers"), []byte("not a server\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	port, stop := fakeDCC(t, false, 5)
+	defer stop()
+	var logged []string
+	m := NewMetrics()
+	b, err := NewBackends(&Config{
+		PyzorHome: home, DCCServers: "127.0.0.1:" + strconv.Itoa(port), BackendTimeout: 2 * time.Second,
+	}, func(format string, a ...any) { logged = append(logged, logLine(format, a...)) }, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], "pyzor is OFF") {
+		t.Errorf("log: %q", logged)
+	}
+	if r, healthy := b.checkPyzor([]byte(dccProbe)); healthy || r != (PyzorResult{}) || m.backendErr.pyzor != 1 {
+		t.Errorf("pyzor: %+v, healthy=%t, %d errors", r, healthy, m.backendErr.pyzor)
+	}
+	if r, healthy := b.checkDCC([]byte(dccProbe)); !healthy || r.Bulk == nil || *r.Bulk != 5 {
+		t.Errorf("DCC: %+v, healthy=%t", r, healthy)
+	}
+}
+
+// Failed reports are errors of their network; what was not attempted is not.
+func TestFeedbackErrorsAreCounted(t *testing.T) {
+	m := NewMetrics()
+	b, err := NewBackends(&Config{
+		PyzorServers: "127.0.0.1:1", DCCServers: "127.0.0.1:1", RazorDiscovery: "127.0.0.1:1", BackendTimeout: 300 * time.Millisecond,
+	}, nil, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := b.Report([]byte(dccProbe)); r.DCC == nil || *r.DCC || r.Razor || r.Pyzor {
+		t.Errorf("report: %+v", r)
+	}
+	if e := m.backendErr; e.dcc != 1 || e.razor != 0 || e.pyzor != 1 {
+		t.Errorf("without a razor identity: %+v", e)
+	}
+	b.ident = &razor.Identity{User: "u", Pass: "p"}
+	b.Report([]byte(dccProbe))
+	b.Revoke([]byte(dccProbe))
+	if e := m.backendErr; e.dcc != 2 || e.razor != 2 || e.pyzor != 3 {
+		t.Errorf("with one: %+v", e)
+	}
+	b.Revoke([]byte("Subject: x\n\n\n")) // nothing for pyzor to report
+	if m.backendErr.pyzor != 3 {
+		t.Errorf("a message without text counts as an error of pyzor")
+	}
+}
+
+// The recovery of a backend panic must not panic itself without metrics.
+func TestBackendPanicWithoutMetrics(t *testing.T) {
+	b, err := NewBackends(&Config{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := false
+	b.runParallel(func() { panic("one") }, func() { panic("two") }, func() { ran = true })
+	if !ran {
+		t.Error("a panic stopped the other backends")
 	}
 }

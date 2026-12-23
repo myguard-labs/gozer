@@ -46,25 +46,6 @@ func TestMetricsNilSafe(t *testing.T) {
 	m.observe(0.1)
 }
 
-func TestParsePyzorServers(t *testing.T) {
-	if parsePyzorServers("") != nil {
-		t.Error("empty -> nil")
-	}
-	got := parsePyzorServers("a.example, b.example:1234 ,[::1]:24441")
-	if len(got) != 3 {
-		t.Fatalf("len=%d", len(got))
-	}
-	if got[0].Host != "a.example" || got[0].Port != 24441 {
-		t.Errorf("default port: %+v", got[0])
-	}
-	if got[1].Host != "b.example" || got[1].Port != 1234 {
-		t.Errorf("explicit port: %+v", got[1])
-	}
-	if got[2].Host != "::1" || got[2].Port != 24441 {
-		t.Errorf("ipv6: %+v", got[2])
-	}
-}
-
 func TestSplitCommaList(t *testing.T) {
 	if splitCommaList("  ") != nil {
 		t.Error("blank -> nil")
@@ -72,5 +53,22 @@ func TestSplitCommaList(t *testing.T) {
 	got := splitCommaList("d1, d2 ,d3")
 	if len(got) != 3 || got[0] != "d1" || got[2] != "d3" {
 		t.Errorf("got %v", got)
+	}
+}
+
+func TestLatencyHistogram(t *testing.T) {
+	m := NewMetrics()
+	for _, v := range []float64{.001, .005, .006, 10, 11, 100} {
+		m.observe(v)
+	}
+	var b strings.Builder
+	m.write(&b)
+	for _, want := range []string{
+		`_bucket{le="0.005"} 2`, `_bucket{le="0.01"} 3`, `_bucket{le="5"} 3`, `_bucket{le="10"} 4`,
+		`_bucket{le="+Inf"} 6`, "_count 6\n", "_sum 121.012\n",
+	} {
+		if !strings.Contains(b.String(), "gozer_latency_seconds"+want) {
+			t.Errorf("no %q in\n%s", want, b.String())
+		}
 	}
 }

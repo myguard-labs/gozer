@@ -8,11 +8,11 @@ import (
 
 func BenchmarkMemCacheHit(b *testing.B) {
 	c := newMemCache(4096, 5*time.Minute)
-	c.Put("key", []byte(`{"cached":true}`))
+	put(c, "key", []byte(`{"cached":true}`))
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, ok := c.Get("key"); !ok {
+		if _, ok := get(c, "key"); !ok {
 			b.Fatal("unexpected miss")
 		}
 	}
@@ -21,11 +21,11 @@ func BenchmarkMemCacheHit(b *testing.B) {
 func BenchmarkMemCachePutAtCapacity(b *testing.B) {
 	c := newMemCache(4096, 5*time.Minute)
 	for i := 0; i < c.size; i++ {
-		c.Put(strconv.Itoa(i), []byte(`{"cached":true}`))
+		put(c, strconv.Itoa(i), []byte(`{"cached":true}`))
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		c.Put("new-"+strconv.Itoa(i), []byte(`{"cached":true}`))
+		put(c, "new-"+strconv.Itoa(i), []byte(`{"cached":true}`))
 	}
 }

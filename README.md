@@ -52,8 +52,8 @@ orchestrate **D**CC + **R**azor + **P**yzor, which the project calls *DRP*.)
 
 ```
 gozer [serve]               run the HTTP backend on GOZER_HOST:GOZER_PORT (default 0.0.0.0:8077)
-gozer stats                 fetch and print the local /metrics exposition
-gozer health                probe the local /health endpoint (container HEALTHCHECK)
+gozer stats [...]           fetch and print the local /metrics exposition
+gozer health [...]          probe the local /health endpoint (container HEALTHCHECK); --host/--port as for serve
 gozer razor-register [...]  obtain a Razor identity and persist it (--user/--pass/--out)
 gozer pyzor-register [...]  generate/save a Pyzor account credential (--user/--key/--home/--servers)
 gozer dcc-register [...]    save a DCC client-id + password (--client-id/--passwd/--out)
@@ -68,7 +68,7 @@ go build -mod=vendor -trimpath -ldflags="-s -w" -o gozer ./cmd/gozer
 
 Every `serve` option is settable by **environment variable OR CLI flag**
 (precedence: flag > env > default). The request body is capped at **8 MiB**
-(`413` over the limit). `/check`, `/report` and `/revoke` require the token;
+(`413` over the limit; an empty one gets `400`). `/check`, `/report` and `/revoke` require the token;
 `/health` and `/metrics` do not.
 
 ### Registering identities
@@ -93,11 +93,11 @@ DCC has no client-side registration (the dccd operator issues the id+password), 
 |----------|------|---------|---------|
 | `GOZER_TOKEN` / `GOZER_TOKEN_FILE` | `--token` | — | Shared secret for POST auth. **Required** — without it every POST returns `503`. |
 | `GOZER_HOST` / `GOZER_PORT` | `--host` / `--port` | `0.0.0.0` / `8077` | HTTP bind address. |
-| `GOZER_MAX_CONCURRENT` | `--max-concurrent` | `8` | Max in-flight requests; over the limit → `503`. |
-| `GOZER_BACKEND_TIMEOUT` | `--backend-timeout` | `6` (s) | Per-request budget for the backend fan-out. |
+| `GOZER_MAX_CONCURRENT` | `--max-concurrent` | CPU count | Max in-flight requests, each with up to 8 MiB of mail. A request that finds no free slot within the backend timeout gets `503`. |
+| `GOZER_BACKEND_TIMEOUT` | `--backend-timeout` | `6` (s) | Per-request budget for the backend fan-out, name lookups included; at most 10 minutes. A plain number is seconds, `1m30s` works too. |
 | `GOZER_CACHE_TTL` | `--cache-ttl` | `300` (s) | Verdict cache lifetime; `0` disables. |
 | `GOZER_CACHE_SIZE` | `--cache-size` | `4096` | In-memory LRU entries. |
-| `GOZER_REDIS_URL` | — | — | Shared cache across scanners, e.g. `redis://valkey:6379/5`. Else in-process LRU. |
+| `GOZER_REDIS_URL` | — | — | Shared cache across scanners, e.g. `redis://valkey:6379/5`. Else in-process LRU. A report on one scanner then counts for all, except while Redis is down or while old and new versions run side by side: the others can then keep the old verdict for up to `GOZER_CACHE_TTL`. Scanners with other servers or another `RAZOR_MIN_CF` need another prefix. |
 | `GOZER_REDIS_PREFIX` | — | `drp:check:` | Redis key prefix. |
 | `GOZER_VERBOSE` | `--verbose` | `0` | Per-request + startup config logging. |
 | `GOZER_LOG_STDOUT` | `--log-stdout` | `0` | Info/access logs to stdout; errors/warnings always stay on stderr. |
@@ -105,17 +105,17 @@ DCC has no client-side registration (the dccd operator issues the id+password), 
 ### Identities — one per network
 
 Anonymous works for every network and is the default. To use a **known or shared
-identity**, supply it as below. Razor and DCC take credentials from the
-environment; Pyzor reads a standard `accounts` file. (`gozer *-register` writes
+identity**, supply it as below. Each takes
+credentials from the environment or from a file. (`gozer *-register` writes
 the right file for you — see [Registering identities](#registering-identities).)
 
 | Network | How to authenticate | Anonymous default |
 |---------|---------------------|-------------------|
-| **Razor** | `RAZOR_USER` + `RAZOR_PASS` (each also `_FILE`); else the `gozer-identity` file persisted in `RAZORHOME` (`/var/lib/razor`) by `gozer razor-register`. | yes |
+| **Razor** | `RAZOR_USER` + `RAZOR_PASS` (each also `_FILE`); else the `gazor-identity` file persisted in `RAZORHOME` or `--razor-home` (`/var/lib/razor`) by `gozer razor-register`. | yes |
 | **DCC** | `DCC_CLIENT_ID` + `DCC_CLIENT_PASSWD` (`_FILE`); else `DCC_IDS` / `/var/dcc/ids`. | yes (id 1) |
-| **Pyzor** | a pyzor **`accounts` file** at `$PYZOR_HOME/accounts` (`PYZOR_HOME` defaults to `/var/lib/pyzor`); see below. | yes (anonymous) |
+| **Pyzor** | `GYZOR_USER` + `GYZOR_KEY` (`_FILE`), for every server; else a pyzor **`accounts` file** at `$PYZOR_HOME/accounts` (`PYZOR_HOME` or `--pyzor-home`, default `/var/lib/pyzor`); see below. | yes (anonymous) |
 
-**Pyzor authentication.** Pyzor has no credential env var — gyzor loads accounts
+**Pyzor accounts file.** Without `GYZOR_USER`, gyzor loads accounts
 the reference-pyzor way, from `$PYZOR_HOME/accounts`. The file is one line per
 server, `host : port : username : salt,key` (exactly the format `pyzor` itself
 writes). In the distroless, read-only image just mount it read-only into the home
@@ -138,10 +138,15 @@ Generate the `salt,key` with `gozer pyzor-register` (or the stock `pyzor` tool);
 gyzor consumes it byte-for-byte. With no accounts file the Pyzor client is
 anonymous to the public server, which is what most setups want.
 
+A `servers` or `accounts` file in `PYZOR_HOME` that cannot be read turns Pyzor off
+(the log says so) instead of sending digests to another server or as another user.
+DCC and Razor go on.
+
 ### DNS-bypass server overrides
 
 When the container's DNS is flaky, pin each network's servers explicitly
-(comma-separated `host[:port]`, IPv4/IPv6/hostname):
+(comma-separated `host[:port]`, IPv4/IPv6/hostname). gozer does not start with an
+address it cannot read:
 
 | Variable | Flag | Forwarded to |
 |----------|------|--------------|
@@ -169,10 +174,12 @@ gozer has no token).
   threshold. It is `null` if DCC whitelists the message, has no body count or did
   not answer.
 
-- **`POST /report`** — report the message as **spam** to all three networks → `{ "dcc": true, "razor": true, "pyzor": true }`.
+  A message without usable text has no Pyzor digest and gets a Pyzor count of 0.
+
+- **`POST /report`** — report the message as **spam** to all three networks → `{ "dcc": true, "razor": true, "pyzor": true }`. Razor needs an identity for this, and can ask for the text of the message (see [Privacy](#privacy--hardening)).
 - **`POST /revoke`** — report as **ham**. Razor and Pyzor support it; DCC has no network un-report, so its value is `null`.
 - **`GET /health`** — `200 ok`, used by the container healthcheck.
-- **`GET /metrics`** — Prometheus exposition (no auth): per-endpoint counters, cache hit/miss/coalesced, Redis health, `gozer_backend_error_total{backend="dcc|razor|pyzor"}`, and a `gozer_latency_seconds` histogram. `gozer stats` prints it locally (the image ships no curl).
+- **`GET /metrics`** — Prometheus exposition (no auth): per-endpoint counters, requests with a wrong token, cache hit/miss/coalesced, Redis health, `gozer_backend_error_total{backend="dcc|razor|pyzor"}`, and a `gozer_latency_seconds` histogram. `gozer stats` prints it locally (the image ships no curl).
 
 A cache hit is flagged with `X-DRP-Cache: hit` in the response headers.
 
@@ -180,9 +187,14 @@ A cache hit is flagged with `X-DRP-Cache: hit` in the response headers.
 
 The message never touches disk: gozer holds it in memory and computes all three
 checksums in-process. The cache stores only `sha256(body) → verdict`, never the
-body (the same holds for the Redis backend). The only thing leaving the container
-is what collaborative filtering needs — DCC checksums, Razor signatures, Pyzor
-digests — never the raw mail. gozer runs non-root with bounded concurrency, every
+body (the same holds for the Redis backend). A `/check`
+sends only what collaborative filtering needs — DCC checksums, Razor signatures,
+Pyzor digests — never the mail. **A `/report` can send the mail itself to Razor:**
+when the Razor server does not know a reported part yet, it asks for its text, and
+gozer uploads that part with the message headers, as every Razor client does. This
+only happens with a Razor identity; without one `/report` skips Razor.
+
+gozer runs non-root with bounded concurrency, every
 POST is token-authenticated, and the image carries no shell, no curl and no
 writable state; the healthcheck is `gozer health` (the binary probing itself).
 
@@ -210,7 +222,7 @@ the script itself uses whichever is there. Add `gazor`, `gyzor` or
 
 ```sh
 go build -mod=vendor ./...
-go test  -mod=vendor ./...     # HTTP layer + config + cache + dispatch + register
+go test  -mod=vendor ./...     # includes an end-to-end test against three fake networks
 ./fuzz.sh                      # local long fuzzing (10m/target); ./fuzz.sh 1h for longer
 ```
 

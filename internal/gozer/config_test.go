@@ -1,9 +1,12 @@
 package gozer
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -27,66 +30,118 @@ func TestEnvOrFile(t *testing.T) {
 	}
 }
 
-func TestParseIdentityFile(t *testing.T) {
-	dir := t.TempDir()
-	f := filepath.Join(dir, IdentityFile)
-	if err := os.WriteFile(f, []byte("user=alice\npass=s3cr3t\n"), 0o600); err != nil {
-		t.Fatal(err)
+func TestEnvOrFileUnreadable(t *testing.T) {
+	logged := captureLog(t)
+	t.Setenv("FOO_FILE", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("FOO", "from-env")
+	if got := envOrFile("FOO"); got != "from-env" {
+		t.Errorf("got %q", got)
 	}
-	u, p := parseIdentityFile(f)
-	if u != "alice" || p != "s3cr3t" {
-		t.Errorf("parse: got user=%q pass=%q", u, p)
-	}
-
-	u, p = parseIdentityFile(filepath.Join(dir, "missing"))
-	if u != "" || p != "" {
-		t.Errorf("missing file should be empty: got %q/%q", u, p)
+	if !strings.Contains(logged.String(), "FOO_FILE") {
+		t.Errorf("no warning: %q", logged)
 	}
 }
 
-func TestLoadIdentityPrecedence(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, IdentityFile), []byte("user=file-u\npass=file-p\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+func captureLog(t *testing.T) *bytes.Buffer {
+	var b bytes.Buffer
+	log.SetOutput(&b)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return &b
+}
 
-	// env wins over the persisted file.
-	t.Setenv("RAZOR_USER", "env-u")
-	t.Setenv("RAZOR_PASS", "env-p")
-	if u, p := loadIdentity(dir); u != "env-u" || p != "env-p" {
-		t.Errorf("env should win: got %q/%q", u, p)
-	}
-
-	// with no env, fall back to the file.
-	t.Setenv("RAZOR_USER", "")
-	t.Setenv("RAZOR_PASS", "")
-	if u, p := loadIdentity(dir); u != "file-u" || p != "file-p" {
-		t.Errorf("file fallback: got %q/%q", u, p)
+func TestLoadRazorIdentity(t *testing.T) {
+	clearEnv(t)
+	for _, tc := range []struct {
+		name, file, envUser, envPass string
+		user, pass, warning          string
+	}{
+		{"file", "user=file-u\npass=file-p\n", "", "", "file-u", "file-p", ""},
+		{"environment wins", "user=file-u\npass=file-p\n", "env-u", "env-p", "env-u", "env-p", ""},
+		{"half an environment", "user=file-u\npass=file-p\n", "env-u", "", "file-u", "file-p", ""},
+		{"no file", "", "", "", "", "", ""},
+		{"half a file", "user=file-u\n", "", "", "", "", "no user and pass"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logged := captureLog(t)
+			dir := t.TempDir()
+			if tc.file != "" {
+				if err := os.WriteFile(filepath.Join(dir, IdentityFile), []byte(tc.file), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("RAZOR_USER", tc.envUser)
+			t.Setenv("RAZOR_PASS", tc.envPass)
+			c := &Config{RazorHome: dir}
+			c.LoadRazorIdentity()
+			if c.RazorUser != tc.user || c.RazorPass != tc.pass {
+				t.Errorf("got %q/%q", c.RazorUser, c.RazorPass)
+			}
+			if tc.warning == "" && logged.Len() > 0 || !strings.Contains(logged.String(), tc.warning) {
+				t.Errorf("log: %q", logged)
+			}
+		})
 	}
 }
 
 func TestEnvDur(t *testing.T) {
-	t.Setenv("T", "2.5")
-	if got := envDur("T", 6); got != 2500*time.Millisecond {
-		t.Errorf("envDur: got %s", got)
+	for in, want := range map[string]time.Duration{
+		"2.5": 2500 * time.Millisecond, "": 6 * time.Second, "0": 0, "-1": -time.Second,
+		"1500ms": 1500 * time.Millisecond, "2m": 2 * time.Minute,
+	} {
+		logged := captureLog(t)
+		t.Setenv("T", in)
+		if got := envDur("T", 6); got != want || logged.Len() > 0 {
+			t.Errorf("%q: got %s, log %q", in, got, logged)
+		}
 	}
-	t.Setenv("T", "")
-	if got := envDur("T", 6); got != 6*time.Second {
-		t.Errorf("envDur default: got %s", got)
+	for _, in := range []string{"six", "1e10", "-1e300", "NaN", "Inf"} {
+		logged := captureLog(t)
+		t.Setenv("T", in)
+		if got := envDur("T", 6); got != 6*time.Second || !strings.Contains(logged.String(), "invalid T=") {
+			t.Errorf("%q: got %s, log %q", in, got, logged)
+		}
+	}
+}
+
+func TestEnvNumbers(t *testing.T) {
+	logged := captureLog(t)
+	t.Setenv("N", "4294967296")
+	if got := envUint32("N", 7); got != 7 {
+		t.Errorf("33 bits: %d", got)
+	}
+	t.Setenv("N", "4294967295")
+	if got := envUint32("N", 7); got != 4294967295 {
+		t.Errorf("32 bits: %d", got)
+	}
+	t.Setenv("N", "80x")
+	if got := envInt("N", 7); got != 7 || strings.Count(logged.String(), "invalid N=") != 2 {
+		t.Errorf("80x: %d, log %q", got, logged)
+	}
+}
+
+func TestSanitizeCapsBackendTimeout(t *testing.T) {
+	c := &Config{Port: 1, MaxConcurrent: 1, BackendTimeout: 1<<63 - 1}
+	c.sanitize()
+	if c.BackendTimeout != maxBackendTimeout {
+		t.Errorf("BackendTimeout = %s", c.BackendTimeout)
+	}
+}
+
+// clearEnv hides the operator's own settings from the tests.
+func clearEnv(t *testing.T) {
+	t.Helper()
+	for _, e := range os.Environ() {
+		name, _, _ := strings.Cut(e, "=")
+		for _, prefix := range []string{"GOZER_", "GYZOR_", "GAZOR_", "RAZOR", "PYZOR", "DCC_"} {
+			if strings.HasPrefix(name, prefix) {
+				t.Setenv(name, "")
+			}
+		}
 	}
 }
 
 func TestLoadConfigDefaults(t *testing.T) {
-	for _, k := range []string{
-		"GOZER_HOST", "GOZER_PORT", "GOZER_BACKEND_TIMEOUT", "GOZER_MAX_CONCURRENT",
-		"GOZER_TOKEN", "GOZER_TOKEN_FILE", "GOZER_CACHE_TTL", "GOZER_REDIS_URL",
-		"RAZOR_USER", "RAZOR_PASS", "RAZORHOME", "DCCPROC",
-	} {
-		t.Setenv(k, "")
-	}
-	// point RAZORHOME at an empty dir so no stray identity file is found.
-	t.Setenv("RAZORHOME", t.TempDir())
-
+	clearEnv(t)
 	c := LoadConfig()
 	if c.Host != "0.0.0.0" || c.Port != 8077 {
 		t.Errorf("host/port: %s:%d", c.Host, c.Port)
@@ -99,8 +154,5 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 	if c.DCCServers != "" || c.DCCClientID != 0 || c.DCCClientPass != "" {
 		t.Errorf("dcc defaults: %q/%d/%q", c.DCCServers, c.DCCClientID, c.DCCClientPass)
-	}
-	if c.RazorUser != "" || c.RazorPass != "" {
-		t.Errorf("identity should be empty: %q/%q", c.RazorUser, c.RazorPass)
 	}
 }

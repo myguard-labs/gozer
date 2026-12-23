@@ -3,9 +3,10 @@ package gozer
 import (
 	"fmt"
 	"io"
-	"math"
 	"net/http"
+	"sort"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -16,16 +17,17 @@ import (
 // per-backend errors and a request-latency histogram, and renders the text
 // format at /metrics.
 type Metrics struct {
-	checkTotal     uint64
-	reportTotal    uint64
-	revokeTotal    uint64
-	errorTotal     uint64 // request-level errors (busy, bad request)
-	busyTotal      uint64
-	cacheHit       uint64
-	cacheMiss      uint64
-	cacheCoalesced uint64
-	redisError     uint64 // Redis L2 operation failures (fail-open)
-	redisCircuit   uint64 // times the Redis circuit breaker opened
+	checkTotal        uint64
+	reportTotal       uint64
+	revokeTotal       uint64
+	errorTotal        uint64 // bad requests and recovered panics; busy counts apart
+	busyTotal         uint64
+	unauthorizedTotal uint64
+	cacheHit          uint64
+	cacheMiss         uint64
+	cacheCoalesced    uint64
+	redisError        uint64 // Redis L2 operation failures (fail-open)
+	redisCircuit      uint64 // times the Redis circuit breaker opened
 
 	backendErr struct {
 		dcc   uint64
@@ -33,19 +35,17 @@ type Metrics struct {
 		pyzor uint64
 	}
 
-	buckets []float64
-	bcounts []uint64
-	sumBits uint64
-	count   uint64
-}
-
-// NewMetrics builds a Metrics with the standard latency buckets.
-func NewMetrics() *Metrics {
-	return &Metrics{
-		buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
-		bcounts: make([]uint64, 11),
+	latency struct {
+		sync.Mutex
+		counts [len(latencyBuckets) + 1]uint64 // the last one is above every bucket
+		sum    float64
 	}
 }
+
+var latencyBuckets = [...]float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10}
+
+// NewMetrics builds a Metrics.
+func NewMetrics() *Metrics { return &Metrics{} }
 
 func (m *Metrics) inc(p *uint64) {
 	if m != nil {
@@ -87,14 +87,11 @@ func (m *Metrics) observe(seconds float64) {
 	if m == nil {
 		return
 	}
-	for i, b := range m.buckets {
-		if seconds <= b {
-			atomic.AddUint64(&m.bcounts[i], 1)
-			break
-		}
-	}
-	atomicAddFloat64(&m.sumBits, seconds)
-	atomic.AddUint64(&m.count, 1)
+	i := sort.SearchFloat64s(latencyBuckets[:], seconds)
+	m.latency.Lock()
+	defer m.latency.Unlock()
+	m.latency.counts[i]++
+	m.latency.sum += seconds
 }
 
 // ServeHTTP renders the Prometheus text exposition.
@@ -110,8 +107,9 @@ func (m *Metrics) write(w io.Writer) {
 	counter("gozer_check_total", "Total /check requests.", atomic.LoadUint64(&m.checkTotal))
 	counter("gozer_report_total", "Total /report requests.", atomic.LoadUint64(&m.reportTotal))
 	counter("gozer_revoke_total", "Total /revoke requests.", atomic.LoadUint64(&m.revokeTotal))
-	counter("gozer_error_total", "Total request-level errors.", atomic.LoadUint64(&m.errorTotal))
+	counter("gozer_error_total", "Bad requests and recovered backend panics.", atomic.LoadUint64(&m.errorTotal))
 	counter("gozer_busy_total", "Requests rejected because max_concurrent was reached.", atomic.LoadUint64(&m.busyTotal))
+	counter("gozer_unauthorized_total", "Requests with a missing or wrong token.", atomic.LoadUint64(&m.unauthorizedTotal))
 	counter("gozer_cache_hit_total", "Verdict cache hits.", atomic.LoadUint64(&m.cacheHit))
 	counter("gozer_cache_miss_total", "Verdict cache misses.", atomic.LoadUint64(&m.cacheMiss))
 	counter("gozer_cache_coalesced_total", "Requests sharing an in-flight same-key cache miss.", atomic.LoadUint64(&m.cacheCoalesced))
@@ -123,15 +121,17 @@ func (m *Metrics) write(w io.Writer) {
 	fmt.Fprintf(w, "gozer_backend_error_total{backend=\"razor\"} %d\n", atomic.LoadUint64(&m.backendErr.razor))
 	fmt.Fprintf(w, "gozer_backend_error_total{backend=\"pyzor\"} %d\n", atomic.LoadUint64(&m.backendErr.pyzor))
 
-	fmt.Fprint(w, "# HELP gozer_latency_seconds Backend request latency.\n# TYPE gozer_latency_seconds histogram\n")
+	fmt.Fprint(w, "# HELP gozer_latency_seconds Time to answer a request, cache hits included.\n# TYPE gozer_latency_seconds histogram\n")
+	m.latency.Lock()
+	counts, sum := m.latency.counts, m.latency.sum
+	m.latency.Unlock()
 	var cumulative uint64
-	for i, b := range m.buckets {
-		cumulative += atomic.LoadUint64(&m.bcounts[i])
+	for i, b := range latencyBuckets {
+		cumulative += counts[i]
 		fmt.Fprintf(w, "gozer_latency_seconds_bucket{le=\"%s\"} %d\n",
 			strconv.FormatFloat(b, 'g', -1, 64), cumulative)
 	}
-	count := atomic.LoadUint64(&m.count)
-	sum := math.Float64frombits(atomic.LoadUint64(&m.sumBits))
+	count := cumulative + counts[len(latencyBuckets)]
 	fmt.Fprintf(w, "gozer_latency_seconds_bucket{le=\"+Inf\"} %d\n", count)
 	fmt.Fprintf(w, "gozer_latency_seconds_sum %s\n", strconv.FormatFloat(sum, 'g', -1, 64))
 	fmt.Fprintf(w, "gozer_latency_seconds_count %d\n", count)
@@ -139,13 +139,3 @@ func (m *Metrics) write(w io.Writer) {
 
 // observeSince records a latency sample from a start time.
 func (m *Metrics) observeSince(t time.Time) { m.observe(time.Since(t).Seconds()) }
-
-func atomicAddFloat64(addr *uint64, delta float64) {
-	for {
-		old := atomic.LoadUint64(addr)
-		next := math.Float64bits(math.Float64frombits(old) + delta)
-		if atomic.CompareAndSwapUint64(addr, old, next) {
-			return
-		}
-	}
-}

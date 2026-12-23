@@ -45,6 +45,30 @@ func TestPyzorRegisterSplitsCombinedKey(t *testing.T) {
 	}
 }
 
+func TestPyzorRegisterServers(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "servers"), []byte("own.example:1234\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	register := func(home, servers string) (string, error) {
+		path, _, _, err := PyzorRegister(home, servers, "alice", "aa,bb", "cc")
+		if err != nil {
+			return "", err
+		}
+		data, err := os.ReadFile(path)
+		return string(data), err
+	}
+	if got, err := register(home, ""); err != nil || got != "own.example : 1234 : alice : cc,bb\n" {
+		t.Errorf("with a servers file: %q, %v", got, err)
+	}
+	if got, err := register(t.TempDir(), ""); err != nil || !strings.HasPrefix(got, "public.pyzor.org : 24441 : alice") {
+		t.Errorf("without: %q, %v", got, err)
+	}
+	if got, err := register(t.TempDir(), "h.example:x"); err == nil {
+		t.Errorf("bad port: %q", got)
+	}
+}
+
 func TestPyzorRegisterRequiresUser(t *testing.T) {
 	if _, _, _, err := PyzorRegister(t.TempDir(), "", "", "", ""); err == nil {
 		t.Fatal("expected error for empty user")
@@ -53,11 +77,11 @@ func TestPyzorRegisterRequiresUser(t *testing.T) {
 
 func TestDCCRegister(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ids")
-	if err := DCCRegister(path, 32, "pw"); err != nil {
+	if err := DCCRegister(path, 40000, "pw"); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(path)
-	if !strings.Contains(string(data), "32 pw") {
+	if !strings.Contains(string(data), "40000 pw") {
 		t.Fatalf("ids entry missing: %q", data)
 	}
 	// Anonymous id is rejected by the gdcc validator.
