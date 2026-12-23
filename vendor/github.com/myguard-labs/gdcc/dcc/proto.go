@@ -1,3 +1,6 @@
+// Contains code ported or generated from DCC 2.3.169. The DCC notice and its
+// conditions are in LICENSE.DCC and apply to this file.
+
 package dcc
 
 import (
@@ -14,19 +17,22 @@ import (
 
 const (
 	dccPktVers    = 12   // DCC_PKT_VERS (newest)
+	dccPktVersMin = 4    // DCC_PKT_VERS_MIN
 	dccSrvrPort   = 6277 // DCC_SRVR_PORT
-	bulkThreshold = 10   // BULK_THRESHOLD
 
 	dccTgtsTooMany = 0x00fffff0 // DCC_TGTS_TOO_MANY ("many")
 	dccTgtsOK      = 0x00fffff1 // DCC_TGTS_OK (certified not spam)
 	dccTgtsOK2     = 0x00fffff2 // DCC_TGTS_OK2 (half certified)
 	dccTgtsMask    = 0x00ffffff // DCC_TGTS_MASK
+	dccTgtsSpam    = 0x01000000 // DCC_TGTS_SPAM (flag in a report: count it as "many")
+	dccTgtsRptMax  = 2000       // DCC_TGTS_RPT_MAX, a server ignores a report for more
 
 	dccIDAnon = 1 // DCC_ID_ANON
 
-	hdrLen = 24 // DCC_HDR: len2 vers1 op1 sender4 op_nums(4*4)
-	ckLen  = 18 // DCC_CK: type1 len1 sum16
-	sigLen = 16 // DCC_SIGNATURE
+	hdrLen    = 24 // DCC_HDR: len2 vers1 op1 sender4 op_nums(4*4)
+	ckLen     = 18 // DCC_CK: type1 len1 sum16
+	sigLen    = 16 // DCC_SIGNATURE
+	passwdLen = 32 // DCC_PASSWD
 )
 
 // opcodes (DCC_OPS)
@@ -45,7 +51,7 @@ type opNums struct{ h, p, r, t uint32 }
 // query builds a DCC_OP_QUERY/REPORT packet for the reportable checksums.
 // tgts is 0 for a query; for a report it is the recipient count (already
 // OR'd with DCC_TGTS_SPAM by the caller if spam). The signature is appended:
-// zero for anonymous, else MD5(passwd16 || packet-without-sig).
+// zero for anonymous, else MD5(password field || packet-without-sig).
 func buildQuery(op int, sender uint32, nums opNums, tgts uint32, cks []Checksum, passwd []byte) []byte {
 	var reportable []Checksum
 	for _, c := range cks {
@@ -116,15 +122,15 @@ func verifyAnswerSig(buf, passwd []byte) bool {
 	return hmac.Equal(h.Sum(nil), buf[len(buf)-sigLen:]) // constant-time
 }
 
-// passwd16 pads/truncates a password to the fixed 16-byte field the signature
-// keys on (DCC_MAX_PASSWD). Empty → nil (anonymous, zero signature).
-func passwd16(s string) []byte {
+// signingKey pads a password with NULs to the size of DCC_PASSWD: the signature
+// covers the whole field, not only the characters. Empty means anonymous.
+func signingKey(s string) []byte {
 	if s == "" {
 		return nil
 	}
-	var b [sigLen]byte
-	copy(b[:], s)
-	return b[:]
+	b := make([]byte, passwdLen)
+	copy(b, s)
+	return b
 }
 
 // answerCount is the server's pair for one queried checksum.
@@ -134,14 +140,14 @@ type answerCount struct {
 }
 
 // parseAnswer decodes a DCC_OP_ANSWER for n queried checksums and returns the
-// per-checksum counts in the order they were sent. The trailing signature is
-// not verified (anonymous servers send a zero signature).
-func parseAnswer(buf []byte, n uint32, wantNums opNums) ([]answerCount, error) {
-	if len(buf) < hdrLen {
-		return nil, fmt.Errorf("dcc: short answer (%d bytes)", len(buf))
+// per-checksum counts in the order they were sent. A packet that is not an intact
+// answer to this transaction gives errMismatch: anyone can send us UDP packets,
+// so junk must not end the wait for the real answer.
+func parseAnswer(buf []byte, n uint32, wantNums opNums, passwd []byte) ([]answerCount, error) {
+	if len(buf) < hdrLen+sigLen || int(binary.BigEndian.Uint16(buf[0:2])) != len(buf) ||
+		buf[2] < dccPktVersMin || buf[2] > dccPktVers {
+		return nil, errMismatch
 	}
-	pktLen := int(binary.BigEndian.Uint16(buf[0:2]))
-	op := buf[3]
 	nums := opNums{
 		h: binary.BigEndian.Uint32(buf[8:12]),
 		p: binary.BigEndian.Uint32(buf[12:16]),
@@ -150,19 +156,20 @@ func parseAnswer(buf []byte, n uint32, wantNums opNums) ([]answerCount, error) {
 	if nums.h != wantNums.h || nums.p != wantNums.p || nums.r != wantNums.r {
 		return nil, errMismatch
 	}
-	if op == opError {
-		msg := buf[hdrLen:]
-		if len(msg) > 128 {
-			msg = msg[:128]
-		}
-		return nil, fmt.Errorf("dcc: server error: %s", trimNul(msg))
+	// Before anything in the packet is believed, error text included.
+	if !verifyAnswerSig(buf, passwd) {
+		return nil, errBadSig
 	}
-	if op != opAnswer {
-		return nil, fmt.Errorf("dcc: unexpected op %d", op)
+	switch buf[3] {
+	case opAnswer:
+	case opError:
+		return nil, fmt.Errorf("dcc: server error: %q", trimNul(buf[hdrLen:len(buf)-sigLen]))
+	default:
+		return nil, errMismatch
 	}
 	want := hdrLen + int(n)*8 + sigLen
-	if pktLen != want || len(buf) < want {
-		return nil, fmt.Errorf("dcc: answer length %d, expected %d", pktLen, want)
+	if len(buf) != want {
+		return nil, fmt.Errorf("dcc: answer length %d, expected %d", len(buf), want)
 	}
 
 	out := make([]answerCount, n)
@@ -177,9 +184,14 @@ func parseAnswer(buf []byte, n uint32, wantNums opNums) ([]answerCount, error) {
 	return out, nil
 }
 
-// errMismatch marks a response whose transaction id is not ours (a stray or
-// late datagram); the caller keeps waiting.
-var errMismatch = errors.New("dcc: response transaction id mismatch")
+var (
+	// errMismatch marks a packet that is not an answer to our transaction (junk,
+	// or a stray or late datagram); the caller keeps waiting.
+	errMismatch = errors.New("dcc: not an answer to this transaction")
+	// errBadSig marks an answer not signed with our password. The caller keeps
+	// waiting for a genuine one.
+	errBadSig = errors.New("dcc: answer is not signed with our password")
+)
 
 func trimNul(b []byte) string {
 	for i, c := range b {

@@ -1,13 +1,13 @@
 # github.com/cespare/xxhash/v2 v2.3.0
 ## explicit; go 1.11
 github.com/cespare/xxhash/v2
-# github.com/myguard-labs/gazor v1.1.0
+# github.com/myguard-labs/gazor v1.1.1
 ## explicit; go 1.24
 github.com/myguard-labs/gazor/razor
-# github.com/myguard-labs/gdcc v1.1.0
+# github.com/myguard-labs/gdcc v1.1.1
 ## explicit; go 1.23
 github.com/myguard-labs/gdcc/dcc
-# github.com/myguard-labs/gyzor v1.1.0
+# github.com/myguard-labs/gyzor v1.1.1
 ## explicit; go 1.24
 github.com/myguard-labs/gyzor/pyzor
 # github.com/redis/go-redis/v9 v9.20.1
@@ -30,27 +30,5 @@ github.com/redis/go-redis/v9/push
 # go.uber.org/atomic v1.11.0
 ## explicit; go 1.18
 go.uber.org/atomic
-# golang.org/x/net v0.38.0
+# golang.org/x/sys v0.31.0
 ## explicit; go 1.23.0
-golang.org/x/net/html
-golang.org/x/net/html/atom
-golang.org/x/net/html/charset
-# golang.org/x/text v0.23.0
-## explicit; go 1.23.0
-golang.org/x/text/encoding
-golang.org/x/text/encoding/charmap
-golang.org/x/text/encoding/htmlindex
-golang.org/x/text/encoding/internal
-golang.org/x/text/encoding/internal/identifier
-golang.org/x/text/encoding/japanese
-golang.org/x/text/encoding/korean
-golang.org/x/text/encoding/simplifiedchinese
-golang.org/x/text/encoding/traditionalchinese
-golang.org/x/text/encoding/unicode
-golang.org/x/text/internal/language
-golang.org/x/text/internal/language/compact
-golang.org/x/text/internal/tag
-golang.org/x/text/internal/utf8internal
-golang.org/x/text/language
-golang.org/x/text/runes
-golang.org/x/text/transform

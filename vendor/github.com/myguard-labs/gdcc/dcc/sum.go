@@ -1,4 +1,7 @@
-// Package dcc is a clean-room Go implementation of a DCC (Distributed Checksum
+// Contains code ported or generated from DCC 2.3.169. The DCC notice and its
+// conditions are in LICENSE.DCC and apply to this file.
+
+// Package dcc is a Go port of the DCC (Distributed Checksum
 // Clearinghouse) protocol client: it computes the message checksums DCC uses
 // and (later) queries/reports them to DCC servers. It is not DCC itself.
 //
@@ -13,16 +16,16 @@ type CkType uint8
 
 const (
 	CkInvalid   CkType = 0
-	CkIP        CkType = 1 // MD5 of the binary source IPv6 address
-	CkEnvFrom   CkType = 2 // envelope Mail From value
-	CkFrom      CkType = 3 // From: header
-	CkEnvTo     CkType = 4 // envelope Rcpt To value
-	CkMessageID CkType = 5 // Message-ID: header
-	CkReceived  CkType = 6 // last Received: header
-	CkBody      CkType = 7 // whitespace-stripped body
-	CkFuz1      CkType = 8 // fuzzy body checksum 1
-	CkFuz2      CkType = 9 // fuzzy body checksum 2
-	CkSub       CkType = 10
+	CkIP        CkType = 1  // MD5 of the binary source IPv6 address
+	CkEnvFrom   CkType = 2  // envelope Mail From value
+	CkFrom      CkType = 3  // From: header
+	CkSub       CkType = 4  // substitute (locally chosen) header
+	CkMessageID CkType = 5  // Message-ID: header
+	CkReceived  CkType = 6  // last Received: header
+	CkBody      CkType = 7  // whitespace-stripped body
+	CkFuz1      CkType = 8  // fuzzy body checksum 1
+	CkFuz2      CkType = 9  // fuzzy body checksum 2
+	CkEnvTo     CkType = 13 // envelope Rcpt To value
 )
 
 // label is the type name as dccproc -C prints it (clntlib/type2str.c via the

@@ -1,3 +1,6 @@
+// Contains code ported or generated from DCC 2.3.169. The DCC notice and its
+// conditions are in LICENSE.DCC and apply to this file.
+
 package dcc
 
 import "crypto/md5" // #nosec G501 -- DCC checksums are MD5 by protocol
@@ -18,7 +21,7 @@ func toLower(c byte) byte {
 // str2ck is a faithful port of clntlib/ck.c:str2ck. It strips whitespace,
 // the characters <>'", and case, then strips trailing periods, and MD5s the
 // result (optionally prefixed by a substitute-header name).
-func str2ck(hdrName, str string) Sum {
+func str2ck[T string | []byte](hdrName string, str T) Sum {
 	cbuf := make([]byte, 0, hdrCkMax)
 	for i := 0; i < len(str); i++ {
 		if len(cbuf) >= hdrCkMax {

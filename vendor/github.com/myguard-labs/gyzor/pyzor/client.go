@@ -1,14 +1,14 @@
 package pyzor
 
 import (
-	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -17,6 +17,8 @@ import (
 var DefaultServer = Server{Host: "public.pyzor.org", Port: 24441}
 
 const maxPacketSize = 8192
+
+const defaultTimeout = 5 * time.Second
 
 // maxFanout bounds the number of servers queried concurrently per operation, so
 // a very large servers file cannot burst an unbounded number of goroutines/UDP
@@ -38,9 +40,17 @@ type Server struct {
 }
 
 func (s Server) addr() string { return net.JoinHostPort(s.Host, strconv.Itoa(s.Port)) }
-func (s Server) String() string {
-	return fmt.Sprintf("%s:%d", s.Host, s.Port)
-}
+
+// String returns the address in the form ParseServer reads.
+func (s Server) String() string { return s.addr() }
+
+// EmptyDigest is the digest of a message without any usable text, such as one that
+// holds only a picture. All those messages share it, so its counts say nothing
+// about one of them: it is not checked, reported or whitelisted.
+const EmptyDigest = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
+// ErrNoDigest is the error for reporting or whitelisting EmptyDigest.
+var ErrNoDigest = errors.New("the message has no text to make a digest of")
 
 // Client issues pyzor queries to one or more servers.
 type Client struct {
@@ -52,13 +62,18 @@ type Client struct {
 	// explicitly on the CLI/env (--user/--key), which is meant to apply to
 	// whatever server is contacted rather than be matched per address.
 	DefaultAccount Account
-	Timeout        time.Duration
+	// Timeout bounds one whole operation: name lookup and all servers together.
+	Timeout time.Duration
 
 	// Verbose enables per-server debug logging. Server errors are logged
 	// regardless of Verbose. Both go to Log (one preformatted line), or to
 	// stderr when Log is nil — the shim points Log at its own logger.
 	Verbose bool
 	Log     func(string)
+
+	// configErr makes every operation fail: with half a configuration a digest
+	// could go to the wrong server or without the operator's account.
+	configErr error
 
 	addrMu    sync.Mutex           // guards addrCache
 	addrCache map[string]addrEntry // resolved UDP addr cache (short TTL)
@@ -69,27 +84,45 @@ type addrEntry struct {
 	exp  time.Time
 }
 
+// lookupIP is replaced in tests.
+var lookupIP = net.DefaultResolver.LookupNetIP
+
 // resolve returns a (cached) UDP address for s, re-resolving after addrTTL.
 // Resolution failures are not cached. Safe for the shared Client gozer reuses.
-func (c *Client) resolve(s Server) (*net.UDPAddr, error) {
+func (c *Client) resolve(ctx context.Context, s Server) (*net.UDPAddr, error) {
 	key := s.addr()
-	now := time.Now()
 	c.addrMu.Lock()
-	if e, ok := c.addrCache[key]; ok && now.Before(e.exp) {
-		c.addrMu.Unlock()
+	e, ok := c.addrCache[key]
+	c.addrMu.Unlock()
+	if ok && time.Now().Before(e.exp) {
 		return e.addr, nil
 	}
-	c.addrMu.Unlock()
-
-	addr, err := net.ResolveUDPAddr("udp", key)
-	if err != nil {
+	if s.Port < 1 || s.Port > 65535 {
+		return nil, fmt.Errorf("invalid port %d", s.Port)
+	}
+	var ips []netip.Addr
+	if ip, err := netip.ParseAddr(s.Host); err == nil {
+		ips = []netip.Addr{ip} // the resolver would drop the zone of fe80::1%eth0
+	} else if ips, err = lookupIP(ctx, "ip", s.Host); err != nil {
 		return nil, err
 	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no address for %s", s.Host)
+	}
+	// Prefer IPv4, as net.ResolveUDPAddr does.
+	ip := ips[0].Unmap()
+	for _, a := range ips {
+		if a.Unmap().Is4() {
+			ip = a.Unmap()
+			break
+		}
+	}
+	addr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, uint16(s.Port))) // #nosec G115 -- checked above
 	c.addrMu.Lock()
 	if c.addrCache == nil {
 		c.addrCache = make(map[string]addrEntry)
 	}
-	c.addrCache[key] = addrEntry{addr: addr, exp: now.Add(addrTTL)}
+	c.addrCache[key] = addrEntry{addr: addr, exp: time.Now().Add(addrTTL)}
 	c.addrMu.Unlock()
 	return addr, nil
 }
@@ -128,16 +161,31 @@ type ServerResult struct {
 	Err     error
 }
 
-// CheckResult aggregates a check across all servers, the way the rspamd shim
-// consumes it: total report count and the max whitelist count.
-type CheckResult struct {
-	Count     int // summed report counts across servers
-	Whitelist int // max whitelist count across servers
-	Servers   []ServerResult
+func (r ServerResult) ok() bool { return r.Err == nil && r.Code == okCode }
+
+// failure is the reason this server did not accept the request, or nil.
+func (r ServerResult) failure() error {
+	switch {
+	case r.Err != nil:
+		return fmt.Errorf("%s: %w", r.Server, r.Err)
+	case r.Code != okCode:
+		return fmt.Errorf("%s: server answered %d %q", r.Server, r.Code, r.Diag)
+	}
+	return nil
 }
 
-// Config configures a Client. If Servers/Accounts are empty and Home is set,
-// they are loaded from Home/servers and Home/accounts (drop-in with ~/.pyzor).
+// CheckResult aggregates a check across all servers.
+type CheckResult struct {
+	Count     int // highest report count of any server
+	Whitelist int // highest whitelist count of any server
+	Servers   []ServerResult
+	// NoDigest is set when the message has no text to make a digest of. No server
+	// was asked then, and the result is a complete "no hit".
+	NoDigest bool
+}
+
+// Config configures a Client. If Servers is empty or Accounts is nil and Home is
+// set, they are loaded from Home/servers and Home/accounts (drop-in with ~/.pyzor).
 type Config struct {
 	Home     string
 	Servers  []Server
@@ -150,22 +198,53 @@ type Config struct {
 	Log            func(string)
 }
 
-// New builds a Client from cfg, applying sane defaults (public.pyzor.org, 5s).
+// New builds a Client from cfg, applying sane defaults (public.pyzor.org, 5s). A
+// configuration file that exists but cannot be used makes every operation of the
+// Client fail with that error; use Open to get it at once.
 func New(cfg Config) *Client {
-	servers := cfg.Servers
-	if len(servers) == 0 && cfg.Home != "" {
-		servers = LoadServers(filepath.Join(cfg.Home, "servers"))
+	c, err := Open(cfg)
+	if err != nil {
+		c = newClient(cfg, cfg.Servers, nil)
+		c.configErr = err
 	}
+	return c
+}
+
+// Open is New for callers that want to know at once that the configuration files
+// or the default account cannot be used.
+func Open(cfg Config) (*Client, error) {
+	servers, accounts := cfg.Servers, cfg.Accounts
+	var warnings []string
+	if len(servers) == 0 && cfg.Home != "" {
+		var err error
+		if servers, err = ReadServers(filepath.Join(cfg.Home, "servers")); err != nil {
+			return nil, err
+		}
+	}
+	if cfg.DefaultAccount.Username != "" {
+		if err := cfg.DefaultAccount.validate(); err != nil {
+			return nil, err
+		}
+	} else if accounts == nil && cfg.Home != "" {
+		var err error
+		if accounts, warnings, err = ReadAccounts(filepath.Join(cfg.Home, "accounts")); err != nil {
+			return nil, err
+		}
+	}
+	c := newClient(cfg, servers, accounts)
+	for _, w := range warnings {
+		c.logErr("%s", w)
+	}
+	return c, nil
+}
+
+func newClient(cfg Config, servers []Server, accounts map[string]Account) *Client {
 	if len(servers) == 0 {
 		servers = []Server{DefaultServer}
 	}
-	accounts := cfg.Accounts
-	if accounts == nil && cfg.Home != "" {
-		accounts = LoadAccounts(filepath.Join(cfg.Home, "accounts"))
-	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
-		timeout = 5 * time.Second
+		timeout = defaultTimeout
 	}
 	return &Client{
 		Servers:        servers,
@@ -191,22 +270,31 @@ func (c *Client) account(s Server) Account {
 }
 
 // Check computes the digest of the raw message and checks it (message-level API).
-func (c *Client) Check(raw []byte) CheckResult { return c.CheckDigest(Compute(raw)) }
+func (c *Client) Check(raw []byte) CheckResult {
+	return c.CheckContext(context.Background(), raw)
+}
 
-// Report computes the digest of the raw message and reports it as spam.
-func (c *Client) Report(raw []byte) bool { return c.ReportDigest(Compute(raw)) }
-
-// Whitelist computes the digest of the raw message and whitelists (revokes) it.
-func (c *Client) Whitelist(raw []byte) bool { return c.WhitelistDigest(Compute(raw)) }
+// CheckContext is Check, ended early when ctx is done.
+func (c *Client) CheckContext(ctx context.Context, raw []byte) CheckResult {
+	return c.CheckDigestContext(ctx, Compute(raw))
+}
 
 // CheckDigest queries every server (concurrently) and aggregates. Count and
 // Whitelist are the MAX across successful servers, not a sum: pyzor decides a hit
 // per-server, and summing replicated/independent servers would inflate the count
 // and create false hits. Use CheckResult.Hit for the pyzor-correct verdict.
 func (c *Client) CheckDigest(dgst string) CheckResult {
-	res := CheckResult{Servers: c.queryAll(func() *request { return newRequest("check", dgst, false) })}
+	return c.CheckDigestContext(context.Background(), dgst)
+}
+
+// CheckDigestContext is CheckDigest, ended early when ctx is done.
+func (c *Client) CheckDigestContext(ctx context.Context, dgst string) CheckResult {
+	if dgst == EmptyDigest && c.configErr == nil {
+		return CheckResult{NoDigest: true}
+	}
+	res := CheckResult{Servers: c.queryAll(ctx, opCheck, dgst)}
 	for _, sr := range res.Servers {
-		if sr.Err != nil || sr.Code != 200 {
+		if !sr.ok() {
 			continue
 		}
 		if sr.Count > res.Count {
@@ -234,7 +322,7 @@ func (r CheckResult) Hit(rCount, wlCount int) bool {
 	}
 	foundHit := false
 	for _, sr := range r.Servers {
-		if sr.Err != nil || sr.Code != 200 {
+		if !sr.ok() {
 			return false // not all_ok -> never a hit
 		}
 		if sr.WLCount > wlCount {
@@ -247,52 +335,89 @@ func (r CheckResult) Hit(rCount, wlCount int) bool {
 	return foundHit
 }
 
-// AllOK reports whether every queried server returned a successful response.
+// AllOK reports whether the result is complete: every queried server returned a
+// successful response, or there was nothing to ask.
 func (r CheckResult) AllOK() bool {
 	if len(r.Servers) == 0 {
-		return false
+		return r.NoDigest
 	}
 	for _, sr := range r.Servers {
-		if sr.Err != nil || sr.Code != 200 {
+		if !sr.ok() {
 			return false
 		}
 	}
 	return true
+}
+
+// Report computes the digest of the raw message and reports it as spam; true if
+// every server accepted it.
+func (c *Client) Report(raw []byte) bool { return c.ReportContext(context.Background(), raw) == nil }
+
+// ReportContext is Report with the reason of a failure.
+func (c *Client) ReportContext(ctx context.Context, raw []byte) error {
+	return c.broadcast(ctx, opReport, Compute(raw))
 }
 
 // ReportDigest reports the digest as spam to every server; returns true if all OK.
 func (c *Client) ReportDigest(dgst string) bool {
-	return c.broadcast(func() *request { return newRequest("report", dgst, true) })
+	return c.broadcast(context.Background(), opReport, dgst) == nil
+}
+
+// Whitelist computes the digest of the raw message and whitelists (revokes) it;
+// true if every server accepted it.
+func (c *Client) Whitelist(raw []byte) bool {
+	return c.WhitelistContext(context.Background(), raw) == nil
+}
+
+// WhitelistContext is Whitelist with the reason of a failure.
+func (c *Client) WhitelistContext(ctx context.Context, raw []byte) error {
+	return c.broadcast(ctx, opWhitelist, Compute(raw))
 }
 
 // WhitelistDigest whitelists (revokes) the digest on every server; true if all OK.
 func (c *Client) WhitelistDigest(dgst string) bool {
-	return c.broadcast(func() *request { return newRequest("whitelist", dgst, true) })
+	return c.broadcast(context.Background(), opWhitelist, dgst) == nil
 }
 
 // Ping checks reachability of every server; true if all reply OK.
-func (c *Client) Ping() bool {
-	return c.broadcast(func() *request { return newRequest("ping", "", false) })
-}
+func (c *Client) Ping() bool { return c.PingContext(context.Background()) == nil }
 
-// broadcast queries all servers concurrently and reports all-OK.
-func (c *Client) broadcast(mk func() *request) bool {
-	results := c.queryAll(mk)
-	if len(results) == 0 {
-		return false
+// PingContext is Ping with the reason of a failure.
+func (c *Client) PingContext(ctx context.Context) error { return c.broadcast(ctx, opPing, "") }
+
+// broadcast sends one operation to all servers; the error joins what went wrong at
+// each of them.
+func (c *Client) broadcast(ctx context.Context, op, dgst string) error {
+	if dgst == EmptyDigest {
+		c.logErr("%s: %v", op, ErrNoDigest)
+		return ErrNoDigest
 	}
+	results := c.queryAll(ctx, op, dgst)
+	if len(results) == 0 {
+		return errNoServers
+	}
+	var errs []error
 	for _, sr := range results {
-		if sr.Err != nil || sr.Code != 200 {
-			return false
+		if err := sr.failure(); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return true
+	return errors.Join(errs...)
 }
+
+var errNoServers = errors.New("no pyzor servers configured")
 
 // queryAll runs one query per server concurrently (a fresh request each, since
 // every server gets its own Thread/Time/Sig) so total latency is bounded by the
 // slowest server, not the sum — important with unreachable servers in a pipeline.
-func (c *Client) queryAll(mk func() *request) []ServerResult {
+func (c *Client) queryAll(ctx context.Context, op, dgst string) []ServerResult {
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	results := make([]ServerResult, len(c.Servers))
 	var wg sync.WaitGroup
 	// Bound concurrent goroutines/sockets so a huge servers list cannot burst
@@ -305,140 +430,87 @@ func (c *Client) queryAll(mk func() *request) []ServerResult {
 			defer wg.Done()
 			defer func() { <-sem }()
 			sr := ServerResult{Server: s}
-			resp, err := c.query(s, mk())
+			resp, err := c.query(ctx, s, op, dgst)
 			if err != nil {
 				sr.Err = err
 			} else {
-				sr.Code = resp.code()
-				sr.Diag = resp.fields["Diag"]
-				sr.Count = resp.intField("Count")
-				sr.WLCount = resp.intField("WL-Count")
+				sr.Code, sr.Diag, sr.Count, sr.WLCount = resp.code, resp.diag, resp.count, resp.wlCount
 			}
 			results[i] = sr
 		}(i, s)
 	}
 	wg.Wait()
 	for _, sr := range results {
-		if sr.Err != nil {
-			c.logErr("server %s: %v", sr.Server, sr.Err)
+		if err := sr.failure(); err != nil {
+			c.logErr("%s: %v", op, err)
 		} else {
-			c.logDbg("server %s: code=%d count=%d wl=%d", sr.Server, sr.Code, sr.Count, sr.WLCount)
+			c.logDbg("%s: %s: code=%d count=%d wl=%d", op, sr.Server, sr.Code, sr.Count, sr.WLCount)
 		}
 	}
 	return results
 }
 
-// query signs and sends one request over UDP, reads the response, and validates
-// it (complete + matching thread) before returning it.
-func (c *Client) query(s Server, req *request) (*response, error) {
-	thread := generateThread()
-	packet := req.serialize(c.account(s), time.Now().Unix(), thread)
-
-	raddr, err := c.resolve(s)
+// query signs and sends one request over UDP and waits for the answer to it.
+func (c *Client) query(ctx context.Context, s Server, op, dgst string) (response, error) {
+	if c.configErr != nil {
+		return response{}, c.configErr
+	}
+	if ctx.Err() != nil {
+		return response{}, timeoutError(ctx, nil)
+	}
+	raddr, err := c.resolve(ctx, s)
 	if err != nil {
-		return nil, fmt.Errorf("resolve %s: %w", s, err)
+		return response{}, fmt.Errorf("resolve: %w", err)
 	}
 	conn, err := net.DialUDP("udp", nil, raddr)
 	if err != nil {
 		c.invalidateAddr(s) // re-resolve next time instead of waiting out the TTL
-		return nil, fmt.Errorf("dial %s: %w", s, err)
+		return response{}, fmt.Errorf("dial: %w", err)
 	}
 	defer conn.Close()
+	// Closing the socket ends a blocked read at once.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 
-	_ = conn.SetDeadline(time.Now().Add(c.Timeout))
+	thread := generateThread()
+	packet := newRequest(op, dgst).serialize(c.account(s), time.Now().Unix(), thread)
 	if _, err := conn.Write(packet); err != nil {
+		if ctx.Err() != nil {
+			return response{}, timeoutError(ctx, nil)
+		}
 		c.invalidateAddr(s)
-		return nil, fmt.Errorf("send %s: %w", s, err)
+		return response{}, fmt.Errorf("send: %w", err)
 	}
 	bufp := recvPool.Get().(*[]byte)
 	defer recvPool.Put(bufp)
-	n, err := conn.Read(*bufp)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", s, err)
-	}
-	resp := parseResponse((*bufp)[:n])
-	if err := resp.validate(thread); err != nil {
-		return nil, fmt.Errorf("%s: %w", s, err)
-	}
-	// A successful check response MUST carry both count fields; pyzor reads
-	// response["Count"]/["WL-Count"] and would raise on a missing/nonnumeric
-	// value. Reject such a response instead of silently treating it as 0/0.
-	if req.op() == "check" && resp.code() == 200 {
-		if err := resp.requireCounts(); err != nil {
-			return nil, fmt.Errorf("%s: %w", s, err)
+	var skipped error
+	for {
+		n, err := conn.Read(*bufp)
+		if err != nil {
+			c.invalidateAddr(s)
+			if ctx.Err() != nil {
+				return response{}, timeoutError(ctx, skipped)
+			}
+			return response{}, fmt.Errorf("read: %w", err)
 		}
+		// Anyone can send a packet that looks as if it came from the server. One
+		// that is not an answer to this request must not end the wait for it.
+		resp, err := parseResponse((*bufp)[:n], thread, op)
+		if errors.Is(err, errNotOurs) {
+			skipped = err
+			continue
+		}
+		return resp, err
 	}
-	return resp, nil
 }
 
-// --- config files (drop-in with ~/.pyzor in the existing volume) ---
-
-var serverLineRe = regexp.MustCompile(`^[a-zA-Z0-9.-]+:[0-9]+`)
-
-// LoadServers parses a pyzor "servers" file (one host:port per line); falls back
-// to the public server when the file is absent or empty. Mirrors
-// config.load_servers.
-func LoadServers(path string) []Server {
-	f, err := os.Open(path) // #nosec G304 -- operator-provided config path (CLI flag/env), not attacker input
-
-	if err != nil {
-		return []Server{DefaultServer}
+// timeoutError explains why the wait for an answer ended.
+func timeoutError(ctx context.Context, skipped error) error {
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		return ctx.Err()
+	case skipped != nil:
+		return fmt.Errorf("no usable answer in time: %w (%w)", skipped, os.ErrDeadlineExceeded)
 	}
-	defer f.Close()
-
-	var servers []Server
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if !serverLineRe.MatchString(line) {
-			continue
-		}
-		i := strings.LastIndexByte(line, ':')
-		host := line[:i]
-		port, err := strconv.Atoi(line[i+1:])
-		if err != nil {
-			continue
-		}
-		servers = append(servers, Server{Host: host, Port: port})
-	}
-	if len(servers) == 0 {
-		return []Server{DefaultServer}
-	}
-	return servers
-}
-
-// LoadAccounts parses a pyzor "accounts" file
-// ("host : port : username : salt,key"). Mirrors config.load_accounts.
-func LoadAccounts(path string) map[string]Account {
-	accounts := map[string]Account{}
-	f, err := os.Open(path) // #nosec G304 -- operator-provided config path (CLI flag/env), not attacker input
-
-	if err != nil {
-		return accounts
-	}
-	defer f.Close()
-
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		parts := strings.Split(line, ":")
-		if len(parts) != 4 {
-			continue
-		}
-		host := strings.TrimSpace(parts[0])
-		port, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-		if err != nil {
-			continue
-		}
-		username := strings.TrimSpace(parts[2])
-		salt, key, err := keyFromHexStr(strings.TrimSpace(parts[3]))
-		if err != nil || (salt == "" && key == "") {
-			continue
-		}
-		accounts[Server{Host: host, Port: port}.addr()] = Account{Username: username, Salt: salt, Key: key}
-	}
-	return accounts
+	return fmt.Errorf("no answer in time: %w", os.ErrDeadlineExceeded)
 }

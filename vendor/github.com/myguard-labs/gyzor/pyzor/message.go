@@ -1,6 +1,7 @@
 package pyzor
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"strconv"
@@ -21,26 +22,26 @@ type request struct {
 
 func (r *request) add(key, val string) { r.headers = append(r.headers, header{key, val}) }
 
-// op returns the request's Op (always the first header added by newRequest).
-func (r *request) op() string {
-	if len(r.headers) > 0 {
-		return r.headers[0].val
-	}
-	return ""
-}
+// The operations of the protocol that gyzor uses.
+const (
+	opPing      = "ping"
+	opCheck     = "check"
+	opReport    = "report"
+	opWhitelist = "whitelist"
+)
 
 // digestSpecFlat serializes the digest spec [(20,3),(60,3)] as "20,3,60,3",
 // mirroring SimpleDigestSpecBasedRequest.
 const digestSpecFlat = "20,3,60,3"
 
 // newRequest builds an op request. For digest ops pass the digest; for ping it
-// is "". For report/whitelist withSpec adds the Op-Spec header.
-func newRequest(op, digest string, withSpec bool) *request {
+// is "". Only report and whitelist carry the Op-Spec header.
+func newRequest(op, digest string) *request {
 	r := &request{}
 	r.add("Op", op)
 	if digest != "" {
 		r.add("Op-Digest", digest)
-		if withSpec {
+		if op == opReport || op == opWhitelist {
 			r.add("Op-Spec", digestSpecFlat)
 		}
 	}
@@ -86,76 +87,87 @@ func (r *request) headerString() string {
 	return b.String()
 }
 
-// response is a parsed server reply (RFC-822-ish key:value lines).
+const okCode = 200
+
+// response is an answer to one request.
 type response struct {
-	fields map[string]string
+	code    int
+	diag    string
+	count   int // check only
+	wlCount int // check only
 }
 
-func parseResponse(packet []byte) *response {
-	r := &response{fields: map[string]string{}}
+// errNotOurs marks a packet that is not an answer to the request.
+var errNotOurs = errors.New("skipped a packet that does not answer the request")
+
+// parseResponse reads the answer to the op request with this thread. An error that
+// is not errNotOurs means the server did answer, but not in a usable way.
+func parseResponse(packet []byte, thread int, op string) (response, error) {
+	fields := responseFields(packet)
+	for _, k := range []string{"code", "diag", "pv", "thread"} {
+		if _, ok := fields[k]; !ok {
+			return response{}, fmt.Errorf("%w: no %s", errNotOurs, k)
+		}
+	}
+	got, err := strconv.Atoi(fields["thread"])
+	if err != nil {
+		return response{}, fmt.Errorf("%w: thread %q", errNotOurs, fields["thread"])
+	}
+	r := response{diag: fields["diag"]}
+	r.code, err = strconv.Atoi(fields["code"])
+	// A server that could not read the thread of a request answers with one below
+	// threadOKMin. That can only be an error: accepting a success would let anyone
+	// who guesses the port decide the verdict.
+	serverError := err == nil && r.code != okCode && got >= 0 && got < threadOKMin
+	if got != thread && !serverError {
+		return response{}, fmt.Errorf("%w: thread %d instead of %d", errNotOurs, got, thread)
+	}
+	if err != nil {
+		return response{}, fmt.Errorf("invalid Code %q", fields["code"])
+	}
+	if op != opCheck || r.code != okCode {
+		return r, nil
+	}
+	// pyzor reads both counts directly and fails on a missing or non-numeric one.
+	if r.count, err = countField(fields, "Count"); err != nil {
+		return response{}, err
+	}
+	if r.wlCount, err = countField(fields, "WL-Count"); err != nil {
+		return response{}, err
+	}
+	return r, nil
+}
+
+func countField(fields map[string]string, key string) (int, error) {
+	v, ok := fields[strings.ToLower(key)]
+	if !ok {
+		return 0, fmt.Errorf("incomplete answer: no %s", key)
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid %s %q", key, v)
+	}
+	return n, nil
+}
+
+// responseFields reads "Key: value" lines up to the first empty one. As in the
+// email package that pyzor uses, the case of a key does not matter and the first of
+// two equal keys counts.
+func responseFields(packet []byte) map[string]string {
+	fields := map[string]string{}
 	for _, line := range strings.Split(string(packet), "\n") {
 		line = strings.TrimRight(line, "\r")
 		if line == "" {
-			continue
+			break
 		}
-		i := strings.IndexByte(line, ':')
-		if i < 0 {
-			continue
-		}
-		key := strings.TrimSpace(line[:i])
-		val := strings.TrimSpace(line[i+1:])
-		r.fields[key] = val
-	}
-	return r
-}
-
-func (r *response) code() int {
-	c, _ := strconv.Atoi(r.fields["Code"])
-	return c
-}
-
-func (r *response) isOK() bool { return r.code() == 200 }
-
-// validate rejects incomplete or mismatched responses, mirroring pyzor's
-// Response.ensure_complete + read_response thread check. A response must carry
-// Code, Diag, PV and Thread; a Thread in the ok range (>=threadOKMin) must equal
-// the request's thread (error-range threads, <threadOKMin, are accepted as server
-// error replies). Stops a malformed, delayed, or spoofed datagram being treated
-// as authoritative.
-func (r *response) validate(expectedThread int) error {
-	for _, k := range []string{"Code", "Diag", "PV", "Thread"} {
-		if _, ok := r.fields[k]; !ok {
-			return fmt.Errorf("incomplete response: missing %s", k)
-		}
-	}
-	thread, err := strconv.Atoi(r.fields["Thread"])
-	if err != nil {
-		return fmt.Errorf("invalid Thread %q", r.fields["Thread"])
-	}
-	if thread >= threadOKMin && thread != expectedThread {
-		return fmt.Errorf("unexpected thread %d (want %d)", thread, expectedThread)
-	}
-	return nil
-}
-
-func (r *response) intField(key string) int {
-	v, _ := strconv.Atoi(r.fields[key])
-	return v
-}
-
-// requireCounts enforces that a successful check response carries both Count and
-// WL-Count as integers (pyzor reads them directly and would raise otherwise).
-// Prevents a malformed reply with a missing/garbage count becoming an
-// authoritative 0/0 — or, worse, a spurious hit.
-func (r *response) requireCounts() error {
-	for _, k := range []string{"Count", "WL-Count"} {
-		v, ok := r.fields[k]
+		key, val, ok := strings.Cut(line, ":")
 		if !ok {
-			return fmt.Errorf("incomplete check response: missing %s", k)
+			continue
 		}
-		if _, err := strconv.Atoi(v); err != nil {
-			return fmt.Errorf("invalid %s %q", k, v)
+		key = strings.ToLower(strings.TrimSpace(key))
+		if _, dup := fields[key]; !dup {
+			fields[key] = strings.TrimSpace(val)
 		}
 	}
-	return nil
+	return fields
 }

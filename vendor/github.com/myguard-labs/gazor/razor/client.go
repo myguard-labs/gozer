@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"regexp"
@@ -25,6 +24,20 @@ import (
 // maxResponseBytes caps a single server response so a malicious or broken server
 // cannot make the client buffer unbounded data.
 const maxResponseBytes = 1 << 20 // 1 MiB
+
+// maxQueries caps the signatures computed and queried for one message. Each URL
+// host is a signature, a crafted message can name tens of thousands, and every
+// batch of them costs a round trip out of the operation's time budget.
+const maxQueries = 1024
+
+// maxServers caps how many entries of a discovery reply are used.
+const maxServers = 16
+
+// ErrIncomplete is returned by the check functions when a message exceeds the
+// MIME or signature limits and nothing that was examined is listed. The rest was
+// never looked at, so the message must not be taken for "not spam". Revoke returns
+// it when it has revoked only part of such a message.
+var ErrIncomplete = errors.New("message exceeds the signature limits and was only partly handled")
 
 // Defaults mirror Razor2::Client::Config.
 const (
@@ -71,14 +84,12 @@ type Client struct {
 	// sessions over the one connection/session state below.
 	mu sync.Mutex
 
-	conn        net.Conn
-	br          *bufio.Reader
-	connectedTo string
-	srvConf     map[string]string
-	greeting    map[string]string
-	engines     map[int]bool
-	minCfVal    int
-	authed      bool
+	conn     net.Conn
+	br       *bufio.Reader
+	srvConf  map[string]string
+	greeting map[string]string
+	engines  map[int]bool
+	minCfVal int
 
 	// opCtx/opDeadline bound ONE public operation (set under mu in the entry
 	// points). opDeadline is the single total budget for the whole op —
@@ -106,6 +117,17 @@ func (c *Client) endOp() {
 	c.opDeadline = time.Time{}
 }
 
+// withShare runs f with 1/n of the remaining time, so one server that does not
+// answer cannot use up what the candidates after it need. It covers everything f
+// does: name resolution, the connection, and every read and write.
+func (c *Client) withShare(n int, f func() error) error {
+	if whole := c.opDeadline; !whole.IsZero() {
+		c.opDeadline = time.Now().Add(c.budget() / time.Duration(n))
+		defer func() { c.opDeadline = whole }()
+	}
+	return f()
+}
+
 // budget is the remaining time for the current op, used for each network
 // dial/read so the whole operation cannot exceed opDeadline. A floor keeps a
 // final attempt from using a zero/negative deadline (which never times out).
@@ -119,10 +141,16 @@ func (c *Client) budget() time.Duration {
 	return time.Millisecond
 }
 
-// opErr reports the current op's context error (cancelled/expired), or nil.
+// opErr reports why the current op must stop: its context is done, or its total
+// deadline has passed. Otherwise nil.
 func (c *Client) opErr() error {
 	if c.opCtx != nil {
-		return c.opCtx.Err()
+		if err := c.opCtx.Err(); err != nil {
+			return err
+		}
+	}
+	if !c.opDeadline.IsZero() && !time.Now().Before(c.opDeadline) {
+		return context.DeadlineExceeded
 	}
 	return nil
 }
@@ -186,14 +214,15 @@ type PartSig struct {
 }
 
 // Signatures computes the razor signatures for a raw message offline, using the
-// default ep4 (7542-10) and engines {4,8} — no server contact. Useful for
+// default ep4 (7542-10) and engines {4,8} — no server contact. A message with
+// more than 1,024 distinct signatures or parts is only partly covered. Useful for
 // debugging and for callers that only need the digests.
 func Signatures(mail []byte) []PartSig {
 	c := &Client{engines: map[int]bool{4: true, 8: true}}
-	parts := c.prepare(mail)
-	c.computeSigs(parts, "7542-10")
-	out := make([]PartSig, 0, len(parts))
-	for i, p := range parts {
+	msg := c.prepare(mail)
+	_, _ = c.computeSigs(msg.parts, "7542-10") // no deadline is set, so no error
+	out := make([]PartSig, 0, len(msg.parts))
+	for i, p := range msg.parts {
 		ps := PartSig{Index: i, Skip: p.skip, E8: p.sigs[8]}
 		if s := p.sigs[4]; len(s) > 0 {
 			ps.E4 = s[0]
@@ -203,7 +232,8 @@ func Signatures(mail []byte) []PartSig {
 	return out
 }
 
-// Check returns whether mail (a raw RFC822 message) is known spam.
+// Check returns whether mail (a raw RFC822 message) is known spam. A message too
+// large to check completely returns ErrIncomplete unless a listed part was found.
 func (c *Client) Check(mail []byte) (bool, error) {
 	return c.CheckContext(context.Background(), mail)
 }
@@ -225,6 +255,9 @@ func (c *Client) CheckContext(ctx context.Context, mail []byte) (bool, error) {
 }
 
 func (c *Client) checkLocked(mail []byte) (bool, error) {
+	if err := c.checkMinCf(); err != nil {
+		return false, err
+	}
 	if err := c.ensureCatalogue(); err != nil {
 		return false, err
 	}
@@ -234,25 +267,39 @@ func (c *Client) checkLocked(mail []byte) (bool, error) {
 	// legitimate ham: without engines we cannot make a verdict, so error rather
 	// than silently returning "not spam".
 	if len(c.engines) == 0 {
-		return false, errors.New("no usable engines negotiated with server")
+		return false, errNoEngines
 	}
 
-	parts := c.prepare(mail)
-	c.computeSigs(parts, c.ep4())
-
-	queries, order := c.buildCheckQueries(parts)
-	if len(queries) == 0 {
-		return false, nil // no signatures to query (empty/skipped parts), not spam
-	}
-	resp, err := c.exchange(queries)
+	msg := c.prepare(mail)
+	cut, err := c.computeSigs(msg.parts, c.ep4())
 	if err != nil {
 		return false, err
 	}
-	if err := c.distribute(order, resp); err != nil {
+
+	// Stop at the first batch that settles the verdict.
+	queries := c.buildCheckQueries(msg.parts)
+	rows, err := c.ask(queries, func(rows []map[string]string) bool {
+		return c.isListed(msg.parts, rows)
+	})
+	switch {
+	case c.isListed(msg.parts, rows):
+		return true, nil
+	case err != nil:
 		return false, err
+	case cut || msg.truncated:
+		return false, ErrIncomplete
 	}
-	return c.checkLogic(parts), nil
+	// Perl logs an error answer and counts it as "not listed". The server did not
+	// say that, so a caller must be able to tell the two apart.
+	for _, r := range rows {
+		if e, ok := r["err"]; ok {
+			return false, fmt.Errorf("server returned err %q for a signature", e)
+		}
+	}
+	return false, nil
 }
+
+var errNoEngines = errors.New("no usable engines negotiated with server")
 
 // CheckSig checks a single precomputed signature (cmd-line style). ep4 is only
 // needed for engine 4.
@@ -261,6 +308,9 @@ func (c *Client) CheckSig(engine int, sig, ep4 string) (bool, error) {
 	defer c.mu.Unlock()
 	c.beginOp(context.Background())
 	defer c.endOp()
+	if err := c.checkMinCf(); err != nil {
+		return false, err
+	}
 	if err := c.ensureCatalogue(); err != nil {
 		return false, err
 	}
@@ -275,19 +325,14 @@ func (c *Client) CheckSig(engine int, sig, ep4 string) (bool, error) {
 		}
 		q["ep4"] = ep4
 	}
-	batches := toBatchedQuery([]map[string]string{q}, c.bql(), c.bqs(), true)
-	resp, err := c.exchange(batches)
+	rows, err := c.ask([]map[string]string{q}, nil)
 	if err != nil {
 		return false, err
 	}
-	var flat []map[string]string
-	for _, r := range resp {
-		flat = append(flat, fromBatchedQuery(strings.TrimSuffix(r, ".\r\n"))...)
+	if e, ok := rows[0]["err"]; ok {
+		return false, fmt.Errorf("server returned err %q", e)
 	}
-	if len(flat) == 0 {
-		return false, nil
-	}
-	return c.respIsSpam(flat[0]), nil
+	return c.respIsSpam(rows[0]), nil
 }
 
 // Report submits mail as spam to a nomination server (requires Ident).
@@ -326,26 +371,37 @@ type part struct {
 	cleanedVR8 []byte
 	skip       bool
 	sigs       map[int][]string
-	sent       []map[string]string
-	resp       []map[string]string
-	spam       int
-	ct         int
+	queries    []int // check: indexes into the deduplicated query list
 }
 
-func (c *Client) prepare(mail []byte) []*part {
-	_, bodyparts := prepMail(mail, true, agentName+" v"+razorVersion)
-	parts := make([]*part, 0, len(bodyparts))
+// message is a mail split into its report headers and body parts.
+type message struct {
+	headers   []byte
+	parts     []*part
+	truncated bool // a MIME limit was hit: parts is not the whole message
+}
+
+func (c *Client) prepare(mail []byte) message {
+	headers, bodyparts, truncated := prepMail(mail, true, agentName+" v"+razorVersion)
+	msg := message{headers: headers, truncated: truncated, parts: make([]*part, 0, len(bodyparts))}
 	for _, b := range bodyparts {
-		parts = append(parts, &part{body: normalizeCRLF(b), sigs: map[int][]string{}})
+		msg.parts = append(msg.parts, &part{body: normalizeCRLF(b), sigs: map[int][]string{}})
 	}
-	return parts
+	return msg
 }
 
 // computeSigs ports Core.pm compute_sigs: preproc each part (VR8 then VR4),
-// apply the empty-part skip rules, then compute the engine signatures.
-func (c *Client) computeSigs(parts []*part, ep4 string) {
+// apply the empty-part skip rules, then compute the engine signatures. At most
+// maxQueries distinct signatures are kept, plus one per engine for each part beyond that
+// (a report needs one per part); cut says some were left out. The only error is
+// the operation's deadline or cancellation.
+func (c *Client) computeSigs(parts []*part, ep4 string) (cut bool, err error) {
 	engines := c.sortedEngines()
+	distinct := map[sigKey]bool{}
 	for _, p := range parts {
+		if err := c.opErr(); err != nil {
+			return cut, err
+		}
 		p.cleanedVR8 = managerVR8.preproc(p.body)
 		p.cleaned = managerVR4.preproc(p.body)
 		clen := len(p.cleanedVR8)
@@ -368,12 +424,36 @@ func (c *Client) computeSigs(parts []*part, ep4 string) {
 					p.sigs[4] = []string{s}
 				}
 			case 8:
-				if s := vr8Signature(string(p.cleanedVR8)); len(s) > 0 {
+				room := max(maxQueries-len(distinct), 1)
+				all := vr8Signature(string(p.cleanedVR8), maxQueries+1) // one extra shows there were more
+				cut = cut || len(all) > maxQueries
+				var s []string
+				for _, sig := range all { // one that an earlier part had as well takes no room
+					if !distinct[sigKey{e, sig}] {
+						if room == 0 {
+							cut = true
+							continue
+						}
+						room--
+					}
+					s = append(s, sig)
+				}
+				if len(s) > 0 {
 					p.sigs[8] = s
 				}
 			}
+			for _, s := range p.sigs[e] {
+				distinct[sigKey{e, s}] = true
+			}
 		}
 	}
+	return cut || len(distinct) > maxQueries, nil
+}
+
+// sigKey identifies a signature; equal ones in different parts are asked once.
+type sigKey struct {
+	engine int
+	sig    string
 }
 
 // reContentOnly matches the Core.pm "seems empty" rule: a body that is only
@@ -391,69 +471,88 @@ func (c *Client) sortedEngines() []int {
 
 // --- query building / response distribution ---
 
-func (c *Client) buildCheckQueries(parts []*part) ([]string, []*part) {
-	var order []*part
+// buildCheckQueries returns one query per distinct signature, at most maxQueries,
+// and records in each part which of them it depends on.
+func (c *Client) buildCheckQueries(parts []*part) []map[string]string {
 	var flat []map[string]string
+	index := map[sigKey]int{}
 	for _, p := range parts {
+		p.queries = nil
 		if p.skip {
 			continue
 		}
-		p.sent = nil
 		for _, e := range c.sortedEngines() {
-			sigs, ok := p.sigs[e]
-			if !ok || len(sigs) == 0 {
-				continue
-			}
-			for _, s := range sigs {
-				q := map[string]string{"a": "c", "e": strconv.Itoa(e), "s": s}
-				if e == 4 {
-					q["ep4"] = c.ep4()
+			for _, s := range p.sigs[e] {
+				i, ok := index[sigKey{e, s}]
+				if !ok {
+					if len(flat) >= maxQueries {
+						continue
+					}
+					i = len(flat)
+					index[sigKey{e, s}] = i
+					q := map[string]string{"a": "c", "e": strconv.Itoa(e), "s": s}
+					if e == 4 {
+						q["ep4"] = c.ep4()
+					}
+					flat = append(flat, q)
 				}
-				p.sent = append(p.sent, q)
+				p.queries = append(p.queries, i)
 			}
 		}
-		if len(p.sent) > 0 {
-			flat = append(flat, p.sent...)
-			order = append(order, p)
-		}
 	}
-	if len(flat) == 0 {
-		return nil, nil
-	}
-	return toBatchedQuery(flat, c.bql(), c.bqs(), true), order
+	return flat
 }
 
-func (c *Client) distribute(order []*part, responses []string) error {
-	var flat []map[string]string
-	for _, r := range responses {
-		flat = append(flat, fromBatchedQuery(strings.TrimSuffix(r, ".\r\n"))...)
-	}
-	// Require the response count to match the number of submitted queries:
-	// missing or extra responses desynchronise part↔response mapping and would
-	// otherwise be silently dropped, turning a malformed reply into false ham.
-	expected := 0
-	for _, p := range order {
-		expected += len(p.sent)
-	}
-	if len(flat) != expected {
-		return fmt.Errorf("response cardinality mismatch: got %d responses, want %d", len(flat), expected)
-	}
-	i := 0
-	for _, p := range order {
-		for range p.sent {
-			p.resp = append(p.resp, flat[i])
-			i++
+// ask sends queries in batches and returns one reply row per query, in order. A
+// missing or extra row would shift answers onto the wrong signature, so the count
+// of every batch must match. If done is non-nil it is called after each
+// batch and stops the exchange by returning true.
+func (c *Client) ask(queries []map[string]string, done func([]map[string]string) bool) ([]map[string]string, error) {
+	rows := make([]map[string]string, 0, len(queries))
+	for _, batch := range toBatchedQuery(queries, c.bql(), c.bqs(), true) {
+		want := batchRows(batch)
+		resp, err := c.send(batch)
+		if err != nil {
+			return nil, err
+		}
+		got, err := fromBatchedQuery(resp, want)
+		if err != nil {
+			return nil, err
+		}
+		if len(got) != want {
+			return nil, fmt.Errorf("response cardinality mismatch: got %d responses, want %d", len(got), want)
+		}
+		for _, r := range got {
+			if !isAnswer(r) {
+				return nil, errors.New("server reply holds neither a result nor an error")
+			}
+		}
+		rows = append(rows, got...)
+		if done != nil && done(rows) {
+			break
 		}
 	}
-	return nil
+	return rows, nil
+}
+
+// isAnswer reports whether a reply row answers a query: p for a check, res for a
+// report or revoke, err for either. An empty row must not pass for "not listed".
+func isAnswer(r map[string]string) bool {
+	for _, k := range []string{"p", "res", "err"} {
+		if _, ok := r[k]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // respIsSpam ports check_resp for logic_engines='any': sig present (p=1) and
-// (no cf, or cf >= min_cf). err responses are never spam. Also records ct.
+// (no cf, or cf >= min_cf). err responses are never spam.
 func (c *Client) respIsSpam(r map[string]string) bool {
 	if _, ok := r["err"]; ok {
 		return false
 	}
+	// Perl reads a missing p as "bad response, not spam"; only p=1 counts here too.
 	if r["p"] == "1" {
 		if cf, ok := r["cf"]; ok {
 			return atoiDefault(cf, 0) >= c.minCfVal
@@ -463,29 +562,26 @@ func (c *Client) respIsSpam(r map[string]string) bool {
 	return false
 }
 
-// checkLogic ports check_logic with the defaults logic_engines='any',
-// logic_method=4 (any non-contention spam part => spam).
-func (c *Client) checkLogic(parts []*part) bool {
+// isListed ports check_logic with the defaults logic_engines='any',
+// logic_method=4: any part with a spam answer and no contention makes the message
+// spam. rows may still be growing: a part whose answers are not all in is not
+// judged, because a later answer can report contention.
+func (c *Client) isListed(parts []*part, rows []map[string]string) bool {
 	for _, p := range parts {
-		if p.skip {
-			continue
-		}
-		p.ct = 0
-		p.spam = 0
-		for _, r := range p.resp {
-			if ct, ok := r["ct"]; ok {
-				p.ct = atoiDefault(ct, 0)
+		ct, hits, complete := 0, 0, true
+		for _, i := range p.queries {
+			if i >= len(rows) {
+				complete = false
+				break
 			}
-			if c.respIsSpam(r) {
-				p.spam++
+			if v, ok := rows[i]["ct"]; ok {
+				ct = atoiDefault(v, 0)
+			}
+			if c.respIsSpam(rows[i]) {
+				hits++
 			}
 		}
-	}
-	for _, p := range parts {
-		if p.skip || p.ct != 0 {
-			continue
-		}
-		if p.spam > 0 {
+		if hits > 0 && ct == 0 && complete {
 			return true
 		}
 	}
@@ -510,132 +606,165 @@ func (c *Client) reportOrRevoke(ctx context.Context, mail []byte, revoke bool) e
 		return err
 	}
 
-	parts := c.prepare(mail)
-	c.computeSigs(parts, c.ep4())
-	headers, _ := prepMail(mail, true, agentName+" v"+razorVersion)
+	if len(c.engines) == 0 {
+		return errNoEngines
+	}
 
-	dre := atoiDefault(c.srvConf["dre"], 4)
-	if revoke {
-		return c.sendRevoke(parts)
-	}
-	return c.sendReport(parts, headers, dre)
-}
-
-func (c *Client) sendReport(parts []*part, headers []byte, dre int) error {
-	// rcheck round: ask whether the server already has each part's dre sig.
-	var order []*part
-	var flat []map[string]string
-	for _, p := range parts {
-		if p.skip {
-			continue
-		}
-		sigs := p.sigs[dre]
-		if len(sigs) == 0 {
-			continue
-		}
-		q := map[string]string{"a": "r", "e": strconv.Itoa(dre), "s": sigs[0]}
-		if dre == 4 {
-			q["ep4"] = c.ep4()
-		}
-		p.sent = []map[string]string{q}
-		flat = append(flat, q)
-		order = append(order, p)
-	}
-	if len(flat) == 0 {
-		return nil
-	}
-	resp, err := c.exchange(toBatchedQuery(flat, c.bql(), c.bqs(), true))
+	msg := c.prepare(mail)
+	cut, err := c.computeSigs(msg.parts, c.ep4())
 	if err != nil {
 		return err
 	}
-	if err := c.distribute(order, resp); err != nil {
+	if revoke {
+		if err := c.sendRevoke(msg.parts); err != nil {
+			return err
+		}
+		if cut || msg.truncated {
+			return fmt.Errorf("the rest stays reported: %w", ErrIncomplete)
+		}
+		return nil
+	}
+	return c.sendReport(msg, atoiDefault(c.srvConf["dre"], 4))
+}
+
+// errNothingToSend is returned when a report or revoke has no signature to send:
+// the message is empty, or it has no URL and the server only takes URL signatures.
+var errNothingToSend = errors.New("message has no signature the server accepts; nothing was sent")
+
+func (c *Client) sendReport(msg message, dre int) error {
+	// rcheck round: ask whether the server already has each part's dre sig.
+	var order []*part
+	var queries []map[string]string
+	for _, p := range msg.parts {
+		if p.skip || len(p.sigs[dre]) == 0 {
+			continue
+		}
+		q := map[string]string{"a": "r", "e": strconv.Itoa(dre), "s": p.sigs[dre][0]}
+		if dre == 4 {
+			q["ep4"] = c.ep4()
+		}
+		queries = append(queries, q)
+		order = append(order, p)
+	}
+	if len(queries) == 0 {
+		return errNothingToSend
+	}
+	rows, err := c.ask(queries, nil)
+	if err != nil {
 		return err
 	}
 
-	// Send only the parts the server actually asked for (err=230). Mark every
-	// other part skipped so buildReportChunks uploads exactly the requested
-	// parts — Core.pm marks each non-wanted part skipped before make_query, so
-	// uploading all non-skip parts would disclose body parts the server has and
-	// diverge from the reference protocol.
-	wanted := make(map[*part]bool, len(order))
-	for _, p := range order {
-		if len(p.resp) > 0 && p.resp[0]["err"] == "230" {
-			wanted[p] = true
+	// Upload only the parts the server asked for (err=230), like Core.pm:
+	// uploading the others would disclose text the server did not request.
+	var wanted []*part
+	accepted := 0
+	var refused error
+	for i, p := range order {
+		switch err := checkAck(rows[i]); {
+		case err != nil:
+			refused = err
+		case rows[i]["err"] == "230":
+			wanted = append(wanted, p)
+		default:
+			accepted++
 		}
+	}
+	if refused != nil {
+		if len(wanted) == 0 && accepted == 0 {
+			return refused
+		}
+		c.logErr("report: server refused part of the message: %v", refused)
 	}
 	if len(wanted) == 0 {
 		return nil // server already has every part; nothing to upload
 	}
-	for _, p := range parts {
-		if !wanted[p] {
-			p.skip = true
-		}
-	}
 	// Pack the report into one or more chunks (headers + as many part bodies as
 	// fit under bqs), never truncating; submit each and validate the server's
 	// acknowledgement so a rejected report is not reported as success.
-	for _, chunk := range buildReportChunks(headers, parts, c.bqs()) {
+	for _, chunk := range buildReportChunks(msg.headers, wanted, c.bqs()) {
+		if strings.Contains(chunk, "\r\n.\r\n") {
+			return errors.New("report contains the protocol's end marker; refusing to send it")
+		}
 		q := map[string]string{"a": "r", "message": chunk}
-		resp, err := c.exchange(toBatchedQuery([]map[string]string{q}, c.bql(), c.bqs(), true))
+		resp, err := c.send(toBatchedQuery([]map[string]string{q}, c.bql(), c.bqs(), true)[0])
 		if err != nil {
 			return err
 		}
-		if err := checkReportResp(resp); err != nil {
+		if err := checkUploadResp(resp); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// checkReportResp validates report/revoke acknowledgements (Core.pm
-// rcheck_resp): a non-230 err, or res=0, means the server did not accept the
-// submission. err=230 ("wants mail") and res=1 ("accepted") are success.
-func checkReportResp(responses []string) error {
-	if len(responses) == 0 {
-		return errors.New("empty report response")
+// checkUploadResp validates the reply to an uploaded report chunk.
+func checkUploadResp(resp string) error {
+	rows, err := fromBatchedQuery(resp, 1)
+	if err != nil {
+		return err
 	}
-	for _, r := range responses {
-		hs := fromBatchedQuery(strings.TrimSuffix(r, ".\r\n"))
-		if len(hs) == 0 {
-			return errors.New("malformed report response (no fields)")
-		}
-		for _, h := range hs {
-			if e, ok := h["err"]; ok && e != "230" {
-				return fmt.Errorf("server returned err %s", e)
-			}
-			if h["res"] == "0" {
-				return errors.New("server did not accept the report")
-			}
-			// An empty/field-less ack must not pass as success: require an
-			// explicit recognized success marker (res=1, or err=230 "wants mail").
-			if h["res"] != "1" && h["err"] != "230" {
-				return errors.New("report response missing a success result (res=1 / err=230)")
-			}
-		}
+	if len(rows) != 1 {
+		return fmt.Errorf("server sent %d acknowledgements for one upload", len(rows))
+	}
+	return checkAccepted(rows[0])
+}
+
+// checkAccepted validates a final acknowledgement. Unlike checkAck it refuses
+// err=230: that asks for the mail, so nothing has been accepted yet.
+func checkAccepted(h map[string]string) error {
+	if h["err"] == "230" {
+		return errors.New("server still asks for the message (err 230)")
+	}
+	return checkAck(h)
+}
+
+// checkAck validates one answer to the first report round (Core.pm rcheck_resp):
+// res=1 ("accepted") and err=230 ("wants mail") are fine, anything else is not.
+func checkAck(h map[string]string) error {
+	if e, ok := h["err"]; ok && e != "230" {
+		return fmt.Errorf("server returned err %q", e)
+	}
+	if h["res"] == "0" {
+		return errors.New("server did not accept the report")
+	}
+	// An empty/field-less ack must not pass as success: require an explicit
+	// recognized success marker (res=1, or err=230 "wants mail").
+	if h["res"] != "1" && h["err"] != "230" {
+		return errors.New("report response missing a success result (res=1 / err=230)")
 	}
 	return nil
 }
 
 func (c *Client) sendRevoke(parts []*part) error {
 	var flat []map[string]string
+	seen := map[sigKey]bool{}
 	for _, p := range parts {
 		if p.skip {
 			continue
 		}
 		for _, e := range c.sortedEngines() {
 			for _, s := range p.sigs[e] {
+				if seen[sigKey{e, s}] {
+					continue
+				}
+				seen[sigKey{e, s}] = true
 				flat = append(flat, map[string]string{"a": "revoke", "e": strconv.Itoa(e), "s": s})
 			}
 		}
 	}
 	if len(flat) == 0 {
-		return nil
+		return errNothingToSend
 	}
-	resp, err := c.exchange(toBatchedQuery(flat, c.bql(), c.bqs(), true))
+	rows, err := c.ask(flat, nil)
 	if err != nil {
 		return err
 	}
-	return checkReportResp(resp)
+	for _, r := range rows {
+		if err := checkAccepted(r); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // buildReportChunks ports make_query(report): pack the headers plus as many part
@@ -689,18 +818,22 @@ func (c *Client) Register(user, pass string) (*Identity, error) {
 	if pass != "" {
 		q["pass"] = pass
 	}
-	resp, err := c.send([]string{makesis(q)})
+	resp, err := c.send(makesis(q))
 	if err != nil {
 		return nil, err
 	}
-	r := parsesis(resp[0])
+	r := parsesis(resp)
 	if e := r["err"]; e != "" {
-		return nil, fmt.Errorf("register failed: err %s", e)
+		return nil, fmt.Errorf("register failed: err %q", e)
 	}
 	if r["res"] != "1" {
 		return nil, fmt.Errorf("register failed: res %q", r["res"])
 	}
-	return &Identity{User: r["user"], Pass: r["pass"]}, nil
+	id := &Identity{User: r["user"], Pass: r["pass"]}
+	if err := id.validate(); err != nil {
+		return nil, fmt.Errorf("register failed: server sent an unusable identity: %w", err)
+	}
+	return id, nil
 }
 
 // authenticate ports Core.pm authenticate: a=ai -> achal -> HMAC(aresp) -> a=auth.
@@ -708,30 +841,32 @@ func (c *Client) authenticate(id *Identity) error {
 	if id.User == "" || id.Pass == "" {
 		return errors.New("authenticate: empty user/pass")
 	}
-	resp, err := c.send([]string{makesis(map[string]string{
+	resp, err := c.send(makesis(map[string]string{
 		"a": "ai", "user": id.User, "cn": "razor-agents", "cv": razorVersion,
-	})})
+	}))
 	if err != nil {
 		return err
 	}
-	r := parsesis(resp[0])
+	r := parsesis(resp)
 	if e := r["err"]; e != "" {
-		return fmt.Errorf("authenticate (ai) failed: err %s", e)
+		return fmt.Errorf("authenticate (ai) failed: err %q", e)
+	}
+	if r["achal"] == "" {
+		return errors.New("authenticate (ai) failed: server sent no challenge")
 	}
 	iv1, iv2 := xorKey(id.Pass)
 	aresp := hmacSHA1(r["achal"], iv1, iv2)
-	resp, err = c.send([]string{makesis(map[string]string{"a": "auth", "aresp": aresp})})
+	resp, err = c.send(makesis(map[string]string{"a": "auth", "aresp": aresp}))
 	if err != nil {
 		return err
 	}
-	r = parsesis(resp[0])
+	r = parsesis(resp)
 	if e := r["err"]; e != "" {
-		return fmt.Errorf("authenticate (auth) failed: err %s", e)
+		return fmt.Errorf("authenticate (auth) failed: err %q", e)
 	}
 	if r["res"] != "1" {
-		return fmt.Errorf("authentication failed for user %s", id.User)
+		return fmt.Errorf("authentication failed for user %q", id.User)
 	}
-	c.authed = true
 	return nil
 }
 
@@ -748,7 +883,11 @@ func (c *Client) ensureServer(kind string) error {
 	// (gozer builds one per message) don't repeat the separate discovery TCP
 	// handshake every time. The list is just hostnames; a short TTL picks up
 	// Cloudmark changes, and an all-candidates-failed result re-discovers.
-	cacheKey := kind + "\x00" + strings.Join(c.discoveryList(), ",")
+	addrs := make([]string, 0, len(c.discoveryList()))
+	for _, d := range c.discoveryList() {
+		addrs = append(addrs, c.serverAddr(d))
+	}
+	cacheKey := kind + "\x00" + strings.Join(addrs, ",")
 	servers, cached := discCacheGet(cacheKey)
 	if !cached {
 		var err error
@@ -759,14 +898,13 @@ func (c *Client) ensureServer(kind string) error {
 		discCachePut(cacheKey, servers)
 	}
 	var lastErr error
-	for _, s := range servers {
+	for i, s := range servers {
 		if err := c.opErr(); err != nil {
 			return err // cancelled/expired — stop trying candidates
 		}
-		if err := c.connectAndPrepare(s); err == nil {
+		lastErr = c.withShare(len(servers)-i, func() error { return c.connectAndPrepare(s) })
+		if lastErr == nil {
 			return nil
-		} else {
-			lastErr = err
 		}
 	}
 	// every candidate failed — drop the cached list so the next op re-discovers
@@ -802,9 +940,15 @@ func discCacheGet(key string) ([]string, bool) {
 }
 
 func discCachePut(key string, servers []string) {
+	now := time.Now()
 	discMu.Lock()
-	discCache[key] = discEntry{servers: servers, exp: time.Now().Add(discCacheTTL)}
-	discMu.Unlock()
+	defer discMu.Unlock()
+	for k, e := range discCache {
+		if !now.Before(e.exp) {
+			delete(discCache, k)
+		}
+	}
+	discCache[key] = discEntry{servers: servers, exp: now.Add(discCacheTTL)}
 }
 
 func discCacheDel(key string) {
@@ -831,8 +975,16 @@ func (c *Client) discoveryList() []string {
 func (c *Client) discover(kind string) ([]string, error) {
 	want := map[string]string{"catalogue": "csl", "nomination": "nsl"}[kind]
 	var lastErr error
-	for _, disc := range c.discoveryList() {
-		servers, err := c.discoverFrom(disc, want)
+	list := c.discoveryList()
+	for i, disc := range list {
+		if err := c.opErr(); err != nil {
+			return nil, err
+		}
+		var servers []string
+		err := c.withShare(len(list)-i, func() (err error) {
+			servers, err = c.discoverFrom(disc, want)
+			return err
+		})
 		if err != nil {
 			lastErr = err
 			c.logDbg("discovery %s failed: %v", disc, err)
@@ -854,22 +1006,24 @@ func (c *Client) discoverFrom(disc, want string) ([]string, error) {
 	}
 	defer conn.Close()
 	if _, err := readGreeting(conn, br, c.budget()); err != nil {
-		return nil, err
+		return nil, c.opCause(err)
 	}
 	c.conn, c.br = conn, br
-	resp, err := c.send([]string{"a=g&pm=" + want + "\r\n"})
+	resp, err := c.send("a=g&pm=" + want + "\r\n")
 	c.conn, c.br = nil, nil
+	if err != nil {
+		return nil, err
+	}
+	rows, err := fromBatchedQuery(resp, maxInfoRows)
 	if err != nil {
 		return nil, err
 	}
 	var servers []string
 	seen := map[string]bool{}
-	for _, r := range resp {
-		for _, h := range fromBatchedQuery(strings.TrimSuffix(r, ".\r\n")) {
-			if v := h[want]; v != "" && !seen[v] {
-				seen[v] = true
-				servers = append(servers, v)
-			}
+	for _, h := range rows {
+		if v := h[want]; v != "" && !seen[v] && len(servers) < maxServers {
+			seen[v] = true
+			servers = append(servers, v)
 		}
 	}
 	if len(servers) == 0 {
@@ -891,38 +1045,44 @@ func (c *Client) connectAndPrepare(server string) error {
 	greeting, err := readGreeting(conn, br, c.budget())
 	if err != nil {
 		_ = conn.Close()
-		return err
+		return c.opCause(err)
 	}
 	if greeting["sn"] == "" {
 		_ = conn.Close()
 		return fmt.Errorf("server %s: unparsable greeting", server)
 	}
-	c.conn, c.br, c.connectedTo = conn, br, server
+	c.conn, c.br = conn, br
 	c.greeting = greeting
 	c.srvConf = map[string]string{}
 
 	if greeting["a"] == "cg" {
-		if _, err := c.sendNoRead([]string{"cn=razor-agents&cv=" + razorVersion + "\r\n"}); err != nil {
+		if err := c.writeMsg("cn=razor-agents&cv=" + razorVersion + "\r\n"); err != nil {
 			c.disconnect()
 			return err
 		}
 	}
 	// We never cache srl, so always fetch state.
-	resp, err := c.send([]string{"a=g&pm=state\r\n"})
+	resp, err := c.send("a=g&pm=state\r\n")
 	if err != nil {
 		c.disconnect()
 		return err
 	}
-	for _, r := range resp {
-		for _, h := range fromBatchedQuery(strings.TrimSuffix(r, ".\r\n")) {
-			for k, v := range h {
-				c.srvConf[k] = v
-			}
+	rows, err := fromBatchedQuery(resp, maxInfoRows)
+	if err != nil {
+		c.disconnect()
+		return err
+	}
+	for _, h := range rows {
+		for k, v := range h {
+			c.srvConf[k] = v
 		}
 	}
 	c.computeServerConf()
 	return nil
 }
+
+// reEp4 is the syntax of the ep4 parameter: a seed and the separator's bytes.
+var reEp4 = regexp.MustCompile(`^[0-9]+(-[0-9]+)+$`)
 
 // computeServerConf ports Core.pm compute_server_conf: min_cf from ac, ep4 from
 // the greeting, engines from the server's se bitfield ∩ use_engines ∩ supported.
@@ -938,6 +1098,22 @@ func (c *Client) computeServerConf() {
 			c.engines[e] = true
 		}
 	}
+	// Without a usable ep4 engine 4 yields no signature at all, and a mail with
+	// nothing to ask about reads as "not listed".
+	if !reEp4.MatchString(c.ep4()) {
+		delete(c.engines, 4)
+	}
+}
+
+// reMinCf is the MinCf syntax: ac, ac+N, ac-N, or a number.
+var reMinCf = regexp.MustCompile(`^(ac([+-][0-9]+)?|[0-9]+)?$`)
+
+// checkMinCf rejects a MinCf that computeMinCf would silently replace.
+func (c *Client) checkMinCf() error {
+	if !reMinCf.MatchString(strings.ReplaceAll(c.MinCf, " ", "")) {
+		return fmt.Errorf("invalid minimum confidence %q: want ac, ac+N, ac-N or a number", c.MinCf)
+	}
+	return nil
 }
 
 func (c *Client) computeMinCf() int {
@@ -971,11 +1147,39 @@ func (c *Client) computeMinCf() int {
 // --- low-level network ---
 
 func (c *Client) dial(server string) (net.Conn, *bufio.Reader, error) {
-	conn, err := net.DialTimeout("tcp", c.serverAddr(server), c.budget())
+	ctx := c.opCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// The dialer's timeout covers name resolution as well as the connection.
+	conn, err := (&net.Dialer{Timeout: c.budget()}).DialContext(ctx, "tcp", c.serverAddr(server))
 	if err != nil {
 		return nil, nil, err
 	}
-	return conn, bufio.NewReader(conn), nil
+	// Closing the connection is what makes a cancelled operation return at once
+	// instead of waiting for the network deadline.
+	oc := opConn{Conn: conn, stop: context.AfterFunc(ctx, func() { _ = conn.Close() })}
+	return oc, bufio.NewReader(oc), nil
+}
+
+// opConn is a connection that is closed when the operation's context ends.
+type opConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c opConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
+}
+
+// opCause replaces a network error by the reason the operation ended, if it did:
+// a cancelled context shows up as "use of closed network connection".
+func (c *Client) opCause(err error) error {
+	if e := c.opErr(); e != nil {
+		return e
+	}
+	return err
 }
 
 // serverAddr resolves a server entry to a dial address. An entry that already
@@ -999,61 +1203,40 @@ func (c *Client) disconnect() {
 	if c.conn == nil {
 		return
 	}
-	_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	_, _ = c.conn.Write([]byte("a=q\r\n"))
+	if c.opErr() == nil {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(min(c.budget(), 2*time.Second)))
+		_, _ = c.conn.Write([]byte("a=q\r\n"))
+	}
 	_ = c.conn.Close()
-	c.conn, c.br, c.connectedTo = nil, nil, ""
-	c.authed = false
+	c.conn, c.br = nil, nil
 }
 
-// exchange sends batches and returns one raw response per batch.
-func (c *Client) exchange(batches []string) ([]string, error) {
-	if len(batches) == 0 {
-		return nil, nil
-	}
-	return c.send(batches)
-}
-
-// send writes each message and reads back its response (Core.pm _send).
-func (c *Client) send(msgs []string) ([]string, error) {
+// send writes one message and reads its reply (Core.pm _send).
+func (c *Client) send(msg string) (string, error) {
 	if c.conn == nil {
-		return nil, errors.New("not connected")
+		return "", errors.New("not connected")
 	}
-	out := make([]string, 0, len(msgs))
-	for _, m := range msgs {
-		if err := c.opErr(); err != nil {
-			return nil, err // cancelled/expired between batches
-		}
-		if err := c.writeMsg(m); err != nil {
-			return nil, err
-		}
-		r, err := readResponse(c.conn, c.br, c.budget())
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
+	if err := c.opErr(); err != nil {
+		return "", err // cancelled/expired between batches
 	}
-	return out, nil
-}
-
-func (c *Client) sendNoRead(msgs []string) ([]string, error) {
-	if c.conn == nil {
-		return nil, errors.New("not connected")
+	if err := c.writeMsg(msg); err != nil {
+		return "", err
 	}
-	for _, m := range msgs {
-		if err := c.writeMsg(m); err != nil {
-			return nil, err
-		}
+	resp, err := readResponse(c.conn, c.br, c.budget())
+	if err != nil {
+		return "", c.opCause(err)
 	}
-	return nil, nil
+	return resp, nil
 }
 
 func (c *Client) writeMsg(m string) error {
 	if err := c.conn.SetWriteDeadline(time.Now().Add(c.budget())); err != nil {
 		return err
 	}
-	_, err := c.conn.Write([]byte(m))
-	return err
+	if _, err := c.conn.Write([]byte(m)); err != nil {
+		return c.opCause(err)
+	}
+	return nil
 }
 
 // readLineLimited reads up to and including the next '\n', but bounds the line
@@ -1086,64 +1269,37 @@ func readLineLimited(br *bufio.Reader, max int) (string, error) {
 func readGreeting(conn net.Conn, br *bufio.Reader, timeout time.Duration) (map[string]string, error) {
 	_ = conn.SetReadDeadline(time.Now().Add(timeout))
 	line, err := readLineLimited(br, maxResponseBytes)
-	if err != nil && line == "" {
-		return nil, err
+	if err != nil {
+		return nil, fmt.Errorf("incomplete server greeting: %w", err)
 	}
 	return parsesis(line), nil
 }
 
-// readResponse accumulates a server response, terminating on a ".\r\n" line, or
-// after a short idle once data has arrived (single-line, undelimited replies).
+// readResponse reads one complete reply within timeout. A reply whose first line
+// starts with "-" is a batch and ends with a ".\r\n" line; any other reply is a
+// single line. A reply that is cut short is an error: half a confidence value or a
+// missing row must never pass for an answer. A lone ".\r\n" in front of a reply is
+// skipped, for a server that also terminates its single-line replies.
 func readResponse(conn net.Conn, br *bufio.Reader, timeout time.Duration) (string, error) {
+	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return "", err
+	}
 	var sb strings.Builder
-	// Absolute operation deadline: a continuous slow drip cannot keep extending
-	// the per-read idle deadline forever — the whole reply must arrive within
-	// `timeout` of the first read.
-	deadline := time.Now().Add(timeout)
-	first := true
+	total := 0
 	for {
-		d := 250 * time.Millisecond
-		if first {
-			d = timeout
+		line, err := readLineLimited(br, maxResponseBytes-total)
+		total += len(line)
+		if err != nil {
+			return "", fmt.Errorf("incomplete server reply after %d bytes: %w", total, err)
 		}
-		rd := time.Now().Add(d)
-		if rd.After(deadline) {
-			rd = deadline
+		if sb.Len() == 0 && line == ".\r\n" {
+			continue
 		}
-		_ = conn.SetReadDeadline(rd)
-		chunk, err := readLineLimited(br, maxResponseBytes)
-		if chunk != "" {
-			sb.WriteString(chunk)
-			first = false
-		}
-		if sb.Len() > maxResponseBytes {
-			return sb.String(), fmt.Errorf("response exceeded %d bytes", maxResponseBytes)
-		}
-		// readLineLimited returns exactly one line per call, so the protocol
-		// terminator is the standalone ".\r\n" line — detect it on the chunk
-		// instead of rebuilding and HasSuffix-scanning the whole response each
-		// iteration (which was O(n^2)).
-		if chunk == ".\r\n" {
+		sb.WriteString(line)
+		if line == ".\r\n" || sb.String()[0] != '-' {
 			return sb.String(), nil
 		}
-		if err != nil {
-			if (isTimeout(err) || errors.Is(err, io.EOF)) && sb.Len() > 0 {
-				return sb.String(), nil // idle/EOF: reply complete
-			}
-			return sb.String(), err
-		}
-		if !time.Now().Before(deadline) {
-			if sb.Len() > 0 {
-				return sb.String(), nil // deadline reached with data: treat as complete
-			}
-			return sb.String(), fmt.Errorf("response not received within %s", timeout)
-		}
 	}
-}
-
-func isTimeout(err error) bool {
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // --- misc helpers ---

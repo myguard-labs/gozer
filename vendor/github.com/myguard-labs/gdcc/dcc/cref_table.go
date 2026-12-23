@@ -1,3 +1,6 @@
+// Contains code ported or generated from DCC 2.3.169. The DCC notice and its
+// conditions are in LICENSE.DCC and apply to this file.
+
 package dcc
 
 // Code generated from dcc-2.3.169 clntlib/cktbls.c cref_tbl. DO NOT EDIT.
