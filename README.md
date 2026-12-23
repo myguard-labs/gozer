@@ -31,6 +31,7 @@ That repository has the Docker image, the plugins and the install steps.
 ```sh
 export GOZER_TOKEN=$(openssl rand -hex 32)
 gozer serve --host 127.0.0.1 &
+sleep 1
 
 curl -s --data-binary @message.eml -H "X-DRP-Token: $GOZER_TOKEN" \
   http://127.0.0.1:8077/check
@@ -111,7 +112,7 @@ The body is the raw message, at most 8 MiB. Every `POST` needs the token, as
 | `400` | empty body |
 | `401` | wrong or missing token |
 | `413` | body over 8 MiB |
-| `503` | no token configured, or no free slot within the backend timeout |
+| `503` | no token configured, no free slot within the backend timeout, or more than 1,024 requests already waiting |
 
 If a network fails, the answer looks the same as "not found" for Razor and Pyzor. The
 log and `gozer_backend_error_total{backend="dcc|razor|pyzor"}` tell you which one it
@@ -194,8 +195,12 @@ or under another name. DCC and Razor keep working.
 ### Choosing the servers yourself
 
 It is always DNS. If yours is unreliable, name the servers. Each variable takes a
-comma-separated list of `host[:port]`, and gozer refuses to start if it cannot read
-one.
+comma-separated list of `host[:port]`, where the host is a name or an IP address. Put an
+IPv6 address with a port in brackets: `[2001:db8::1]:6277`.
+
+gozer refuses to start if it cannot read a DCC or Pyzor server. It does not check
+`GAZOR_DISCOVERY`: Razor tries those servers in order, and lookups fail only if none of
+them works.
 
 | Variable | Flag | Servers |
 | --- | --- | --- |
