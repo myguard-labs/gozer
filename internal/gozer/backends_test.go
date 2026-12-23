@@ -3,6 +3,7 @@ package gozer
 import (
 	"encoding/binary"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -93,15 +94,38 @@ func TestCheckDCCAccept(t *testing.T) {
 	}
 }
 
-func TestCheckDCCUnknownLowCount(t *testing.T) {
+func TestCheckDCCCountBelowMany(t *testing.T) {
+	for _, cur := range []uint32{0, 5, 130000, dccTgtsMany - 1} {
+		t.Run(strconv.FormatUint(uint64(cur), 10), func(t *testing.T) {
+			port, stop := fakeDCC(t, false, cur)
+			defer stop()
+			r, healthy := dccBackend(port).checkDCC([]byte(dccProbe))
+			if !healthy {
+				t.Fatal("live DCC result marked unhealthy")
+			}
+			if r.Action != "unknown" {
+				t.Errorf("count below many should be unknown, got %q", r.Action)
+			}
+			if r.Bulk == nil {
+				t.Fatalf("bulk = nil, want %d", cur)
+			}
+			if *r.Bulk != int(cur) {
+				t.Errorf("bulk = %d, want %d", *r.Bulk, cur)
+			}
+		})
+	}
+}
+
+// A message without a body has no body checksum, so there is no count to report.
+func TestCheckDCCNoBodyCount(t *testing.T) {
 	port, stop := fakeDCC(t, false, 5)
 	defer stop()
-	r, healthy := dccBackend(port).checkDCC([]byte(dccProbe))
+	r, healthy := dccBackend(port).checkDCC([]byte("From: a@b.c\r\nMessage-ID: <x@y>\r\n\r\n"))
 	if !healthy {
 		t.Fatal("live DCC result marked unhealthy")
 	}
 	if r.Action != "unknown" || r.Bulk != nil {
-		t.Errorf("low count should be unknown/nil, got %q/%v", r.Action, r.Bulk)
+		t.Errorf("no body checksum should be unknown/nil, got %q/%v", r.Action, r.Bulk)
 	}
 }
 
