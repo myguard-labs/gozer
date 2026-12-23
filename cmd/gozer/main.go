@@ -276,7 +276,8 @@ func cmdPyzorRegister(args []string) int {
 
 // cmdDCCRegister persists a DCC client-id + password (issued by the dccd
 // operator — DCC has no client-side registration) to the ids file gozer loads
-// from, then prints it as DCC_CLIENT_ID=/DCC_CLIENT_PASSWD= env lines.
+// from, then names the environment variables that can hold it instead. It does not
+// print the password, which the caller just gave.
 func cmdDCCRegister(args []string) int {
 	cfg := gozer.LoadConfig()
 	fs := flag.NewFlagSet("dcc-register", flag.ContinueOnError)
@@ -309,8 +310,8 @@ func cmdDCCRegister(args []string) int {
 		return 1
 	}
 	fmt.Println("dcc-register: saved client-id", *clientID, "to", path)
-	fmt.Println("dcc-register: environment variables for this identity (use instead of the file):")
+	fmt.Println("dcc-register: environment variables for this identity (use instead of the file),")
+	fmt.Println("dcc-register: with your password in DCC_CLIENT_PASSWD:")
 	fmt.Printf("DCC_CLIENT_ID=%d\n", *clientID)
-	fmt.Printf("DCC_CLIENT_PASSWD=%s\n", passwd)
 	return 0
 }

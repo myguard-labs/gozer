@@ -82,10 +82,11 @@ gozer pyzor-register --user alice | grep '^GYZOR_' > pyzor.env
 ```
 
 It prints `RAZOR_USER`/`RAZOR_PASS`, `GYZOR_USER`/`GYZOR_KEY`/`GYZOR_SALT`, or
-`DCC_CLIENT_ID`/`DCC_CLIENT_PASSWD` respectively. These reuse the gyzor/gazor/gdcc
+`DCC_CLIENT_ID` respectively. These reuse the gyzor/gazor/gdcc
 library register code, so the on-disk formats match the standalone CLIs exactly.
 DCC has no client-side registration (the dccd operator issues the id+password), so
-`dcc-register` only saves what you supply.
+`dcc-register` only saves what you supply, and does not print the password; for the
+environment, set `DCC_CLIENT_PASSWD` yourself.
 
 ## Configuration
 

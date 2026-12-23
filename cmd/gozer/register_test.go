@@ -57,10 +57,13 @@ func TestDCCRegisterCLI(t *testing.T) {
 	if rc != 0 {
 		t.Fatalf("rc=%d out=%q", rc, out)
 	}
-	for _, want := range []string{"saved client-id 40000", "DCC_CLIENT_ID=40000", "DCC_CLIENT_PASSWD=s3cret"} {
+	for _, want := range []string{"saved client-id 40000", "DCC_CLIENT_ID=40000"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("stdout missing %q: %q", want, out)
 		}
+	}
+	if strings.Contains(out, "s3cret") {
+		t.Errorf("stdout shows the password: %q", out)
 	}
 	data, _ := os.ReadFile(ids)
 	if !strings.Contains(string(data), "40000 s3cret") {
