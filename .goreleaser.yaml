@@ -15,7 +15,7 @@ builds:
       - -mod=vendor
     ldflags:
       - -s -w -X main.version={{.Version}}
-    goos: [linux]
+    goos: [linux, freebsd, openbsd]
     goarch: [amd64, arm64]
 
 archives:

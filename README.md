@@ -186,6 +186,26 @@ digests — never the raw mail. gozer runs non-root with bounded concurrency, ev
 POST is token-authenticated, and the image carries no shell, no curl and no
 writable state; the healthcheck is `gozer health` (the binary probing itself).
 
+## Prebuilt binaries
+
+[Releases](https://github.com/myguard-labs/gozer/releases) carry cgo-free
+binaries for Linux, FreeBSD and OpenBSD, each for amd64 and arm64. The Linux and
+FreeBSD ones are static. OpenBSD requires programs to go through its libc, so
+those link to the base system's libc and libpthread and need nothing else.
+
+[`download.sh`](download.sh) fetches the latest one, checks it against the
+release's `checksums.txt`, and installs it only if the checksum matches. Give it
+the OS, the architecture and the destination directory:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/myguard-labs/gozer/main/download.sh
+sh download.sh freebsd amd64 /usr/local/bin
+```
+
+Without curl, download the script with `fetch` on FreeBSD or `ftp` on OpenBSD;
+the script itself uses whichever is there. Add `gazor`, `gyzor` or
+`gdcc` as a fourth argument to get one of those instead.
+
 ## Build / test
 
 ```sh
@@ -194,9 +214,10 @@ go test  -mod=vendor ./...     # HTTP layer + config + cache + dispatch + regist
 ./fuzz.sh                      # local long fuzzing (10m/target); ./fuzz.sh 1h for longer
 ```
 
-CI (`.github/workflows/ci.yml`): build, vet, gofmt, `go test -race`, a ~30s fuzz
-smoke (`FuzzServe`, `FuzzParsePyzorServers`), plus staticcheck, gosec,
-govulncheck and CodeQL. Deep fuzzing is local-only via `fuzz.sh`.
+CI (`.github/workflows/ci.yml`): build, a cross-build of every release
+target, the `download.sh` tests, vet, gofmt, `go test -race`, a ~30s fuzz smoke (`FuzzServe`,
+`FuzzParsePyzorServers`), plus staticcheck, gosec, govulncheck and CodeQL. Deep
+fuzzing is local-only via `fuzz.sh`.
 
 ## See also
 
