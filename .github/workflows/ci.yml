@@ -18,6 +18,18 @@ jobs:
           cache-dependency-path: go.sum
       - name: build
         run: go build -mod=vendor ./...
+      # Every platform the release publishes must keep building; the native build
+      # above only covers the runner's own OS and architecture.
+      - name: cross-build (release targets)
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for target in linux/amd64 linux/arm64 freebsd/amd64 freebsd/arm64; do
+            echo "== $target"
+            GOOS=${target%/*} GOARCH=${target#*/} go build -mod=vendor ./...
+          done
+      - name: download.sh
+        run: ci/test-download.sh
       - name: vet
         run: go vet -mod=vendor ./...
       - name: gofmt
